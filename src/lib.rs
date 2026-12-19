@@ -472,7 +472,10 @@ impl Tree {
             killed: None,
         };
         self.request_stop()?;
-        if self.settle_tokio(child, Instant::now().checked_add(grace)).await? == TreeState::Running
+        if self
+            .settle_tokio(child, Instant::now().checked_add(grace))
+            .await?
+            == TreeState::Running
         {
             stopped.forced = true;
             stopped.killed = self.inner.count();

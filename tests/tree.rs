@@ -384,7 +384,10 @@ fn wait_empty_returns_at_the_limit_without_killing() {
         TreeState::Running
     );
     assert!(started.elapsed() >= limit);
-    assert!(child.try_wait().unwrap().is_none(), "the leader was stopped");
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "the leader was stopped"
+    );
     assert!(
         eof.recv_timeout(Duration::from_millis(200)).is_err(),
         "the grandchild was stopped"
