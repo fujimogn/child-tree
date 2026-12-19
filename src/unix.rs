@@ -308,7 +308,7 @@ impl Tree {
         let members = macos_members(self.group.as_raw_nonzero().get())?;
         let live = members
             .into_iter()
-            .filter(|&pid| child_tree_macos::pid_info(pid).is_ok_and(|info| !info.zombie))
+            .filter(|&pid| child_tree_macos::pid_info(pid).is_ok_and(|info| !exited(&info)))
             .count();
         u32::try_from(live).ok()
     }
@@ -422,8 +422,8 @@ impl Scan {
     }
 }
 
-/// Whether the group has members and all of them are zombies; `None` when
-/// the members cannot be read.
+/// Whether the group has members and all of them are zombies (on macOS, or
+/// exiting); `None` when the members cannot be read.
 #[cfg(target_os = "linux")]
 fn group_zombies(group: i32) -> Option<bool> {
     let members = linux_sys::group_members(group);
@@ -436,13 +436,20 @@ fn group_zombies(group: i32) -> Option<bool> {
     let mut zombies = 0;
     for &pid in &members {
         match child_tree_macos::pid_info(pid) {
-            Ok(info) if info.zombie => zombies += 1,
+            Ok(info) if exited(&info) => zombies += 1,
             // A member that exited and was reaped since the listing.
             Err(error) if error.raw_os_error() == Some(rustix::io::Errno::SRCH.raw_os_error()) => {}
             _ => return Some(false),
         }
     }
     Some(zombies > 0)
+}
+
+/// A zombie, or a process already exiting, which macOS also refuses to
+/// signal and which becomes a zombie next.
+#[cfg(target_os = "macos")]
+fn exited(info: &child_tree_macos::ProcessInfo) -> bool {
+    info.zombie || info.in_exit
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
