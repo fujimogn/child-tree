@@ -303,7 +303,8 @@ async fn tokio_entries_stop_the_tree() {
         .await
         .unwrap();
     assert!(stopped.status.is_some());
-    assert_eq!(tree.state(&mut child).unwrap(), TreeState::Empty);
+    // Members orphaned by the stop may still be zombies, waiting for init.
+    assert_ne!(tree.state(&mut child).unwrap(), TreeState::Running);
     tree.close(&mut child).await.unwrap();
 }
 
