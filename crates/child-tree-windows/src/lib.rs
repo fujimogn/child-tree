@@ -5,15 +5,10 @@
 //! the job is terminated. Spawn the child with `CREATE_SUSPENDED`, then call
 //! [`Job::adopt`] so that the child cannot create a descendant
 //! before it belongs to the job.
-//!
-//! [`file_identity`] reads the volume serial number, file index, and link
-//! count of an open file, which the standard library does not expose on
-//! Windows yet (`windows_by_handle`, rust-lang/rust#63010).
 
 #![cfg(windows)]
 
 use std::{
-    fs::File,
     io, mem,
     os::windows::io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle, RawHandle},
     ptr,
@@ -21,7 +16,6 @@ use std::{
 
 use windows_sys::Win32::{
     Foundation::{HANDLE, NTSTATUS, STATUS_NO_MORE_ENTRIES},
-    Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle},
     System::{
         JobObjects::{
             AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob,
@@ -327,41 +321,4 @@ impl Job {
         }
         Ok(result != 0)
     }
-}
-
-/// What identifies an open file on its volume, and how many names it has.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[non_exhaustive]
-pub struct FileIdentity {
-    /// Serial number of the volume that holds the file.
-    pub volume_serial_number: u32,
-    /// 64-bit file index, unique on the volume for NTFS. ReFS may need the
-    /// 128-bit index, which this value does not carry.
-    pub file_index: u64,
-    /// Number of hard links to the file.
-    pub link_count: u32,
-}
-
-/// Read the identity of an open file (or directory) through its handle.
-///
-/// Compare `volume_serial_number` and `file_index` to tell whether two handles
-/// name one file. Do not include `link_count`, which changes when a hard link
-/// is added or removed. The identity is not a durable proof: an index may be
-/// reused after the file is deleted. Comparing identities is not an atomic
-/// compare-and-replace; the file may change between the read and any later
-/// operation. On ReFS the 64-bit index may not be unique; the 128-bit
-/// `FILE_ID_INFO` would be needed there.
-#[allow(unsafe_code)]
-pub fn file_identity(file: &File) -> io::Result<FileIdentity> {
-    let mut info = BY_HANDLE_FILE_INFORMATION::default();
-    // SAFETY: `file` owns a live handle for the call and `info` is a
-    // writable value of the type the API fills.
-    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &raw mut info) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(FileIdentity {
-        volume_serial_number: info.dwVolumeSerialNumber,
-        file_index: (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
-        link_count: info.nNumberOfLinks,
-    })
 }

@@ -15,7 +15,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use child_tree_windows::{AdoptError, Job, NEW_PROCESS_GROUP, SPAWN_FLAGS, file_identity};
+use child_tree_windows::{AdoptError, Job, NEW_PROCESS_GROUP, SPAWN_FLAGS};
 
 const ROLE: &str = "CHILD_TREE_JOB_ROLE";
 const LIMIT: Duration = Duration::from_secs(20);
@@ -370,35 +370,6 @@ fn tokio_child_is_adopted() {
         assert!(job.contains_tokio_child(&child).unwrap());
         assert!(child.wait().await.unwrap().success());
     });
-}
-
-/// File identity: the same file through two handles and a hard link, and a
-/// different file, are told apart; the link count follows hard links.
-#[test]
-fn file_identity_names_one_file() {
-    let directory =
-        std::env::temp_dir().join(format!("child-tree-file-identity-{}", std::process::id()));
-    std::fs::create_dir_all(&directory).unwrap();
-    let first = directory.join("first");
-    let second = directory.join("second");
-    let link = directory.join("link");
-    std::fs::write(&first, b"a").unwrap();
-    std::fs::write(&second, b"b").unwrap();
-    let a = file_identity(&std::fs::File::open(&first).unwrap()).unwrap();
-    assert_eq!(a.link_count, 1);
-    assert_eq!(
-        a,
-        file_identity(&std::fs::File::open(&first).unwrap()).unwrap()
-    );
-    let b = file_identity(&std::fs::File::open(&second).unwrap()).unwrap();
-    assert_ne!(
-        (a.volume_serial_number, a.file_index),
-        (b.volume_serial_number, b.file_index)
-    );
-    std::fs::hard_link(&first, &link).unwrap();
-    let linked = file_identity(&std::fs::File::open(&link).unwrap()).unwrap();
-    assert_eq!((linked.file_index, linked.link_count), (a.file_index, 2));
-    std::fs::remove_dir_all(&directory).unwrap();
 }
 
 /// The spawn flags only suspend the child. Whether the child gets its own

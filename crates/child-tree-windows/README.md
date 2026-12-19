@@ -12,8 +12,6 @@ own.
 - `Job::terminate`, `Job::counts` and `Job::contains` stop and inspect the
   job; with the `tokio` feature, `adopt_tokio_child` and
   `contains_tokio_child` take a `tokio::process::Child`.
-- `file_identity` reads an open file's volume serial number, file index and
-  link count, which the standard library does not expose on Windows yet.
 
 The crate builds to nothing on other OSes. `unsafe` is limited to the system
 calls behind these functions.

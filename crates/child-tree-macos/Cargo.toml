@@ -17,4 +17,4 @@ default-target = "aarch64-apple-darwin"
 unsafe_code = "deny"
 
 [target.'cfg(target_os = "macos")'.dependencies]
-libc = "=0.2.191"
+libc = "0.2.191"
