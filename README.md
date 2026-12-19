@@ -117,7 +117,7 @@ code that needs a guarantee can check it instead of assuming it.
 | Backend | Job Object (kill on close) | cgroup v2 of its own | process group led by the child |
 | Descendant that calls `setsid` / `setpgid` | stopped | stopped, except one that left the group and either lost its parent before the move or moved itself out of the tree's cgroups ([spawn race](#the-spawn-race)) | **not** stopped |
 | Owner process crashes | descendants stop | descendants remain until `linux::sweep_stale_cgroups` | descendants remain |
-| Polite stop (`request_stop`, first step of `stop`) | none: ask the child first (close stdin, send a message) | `SIGTERM` to every member and to the group | `SIGTERM` to the group |
+| Polite stop (`request_stop`, first step of `stop`) | none by default: ask the child first (close stdin, send a message); Ctrl+Break to the child's console group with `Options::windows_ctrl_break(true)` | `SIGTERM` to every member and to the group | `SIGTERM` to the group |
 | After `detach` | the processes stay in the Job, which no longer kills them on close | the members move back to your cgroup and the tree's cgroup is removed; if that fails, `detach` returns the tree, and the members already moved are put back as far as the kernel allows | nothing is sent |
 | `TreeState::Unreaped` (only zombies left, reaped by a parent outside the tree) | never: a Job does not count exited processes | for a group member outside the cgroup | yes |
 | `Stopped::observed` and `killed` | counted | counted (cgroup members) | counted |
@@ -191,6 +191,7 @@ Everything a caller can change is passed in code. This is the full list.
 | Setting | Where | Default | OS | Effect |
 | --- | --- | --- | --- | --- |
 | `Options::windows_creation_flags(flags)` | `spawn_with`, `tokio::spawn_with` | none | Windows (ignored elsewhere) | Creation flags added to child-tree's own (suspended start, new process group). Flags set on the `Command` itself are replaced. |
+| `Options::windows_ctrl_break(true)` | same | off | Windows (ignored elsewhere) | `request_stop`, and so `stop`, sends Ctrl+Break to the child's console process group. It reaches only processes on your console that have finished starting, and fails if your process has no console, as in a service. Started with `CREATE_NO_WINDOW`, `DETACHED_PROCESS` or `CREATE_NEW_CONSOLE`, the child does not receive it. |
 | `Options::cgroup(linux::CgroupPolicy::Auto)` | same | yes | Linux (ignored elsewhere) | Use a cgroup when your cgroup or an ancestor is marked delegated, else the process group. |
 | `linux::CgroupPolicy::Off` | same | | Linux | Always use the process group. |
 | `linux::CgroupPolicy::Delegated(path)` | same | | Linux | Use a cgroup below your own cgroup; `path` is the delegated cgroup (your own or an ancestor) that carries no mark. A wrong path makes `spawn` fail instead of falling back. |
@@ -279,12 +280,12 @@ an A/A run; see the record.
 | --- | --- |
 | `child-tree` | the cross-platform tree; start here |
 | [`child-tree-windows`](crates/child-tree-windows) | the Windows Job Object underneath, for callers that need the Job itself |
-| [`child-tree-macos`](crates/child-tree-macos) | read-only macOS process observations (group members, start time, zombie state); `child-tree` uses it on macOS to count members and to tell a group of zombies |
+| [`child-tree-macos`](crates/child-tree-macos) | read-only macOS process observations (group members, start time, zombie state, a wait for exit); `child-tree` uses it on macOS to count members, to tell a group of zombies and to wake when the child exits |
 
 `child-tree` itself has no `unsafe` code. The two OS crates keep `unsafe` in a
-few small functions, each a single block around one system call:
-child-tree-windows in six and in the declaration of `NtGetNextThread`,
-child-tree-macos in three. [`tests/unsafe_scope.rs`](tests/unsafe_scope.rs)
+few small functions, each a single block around the system calls it wraps:
+child-tree-windows in eight and in the declaration of `NtGetNextThread`,
+child-tree-macos in four. [`tests/unsafe_scope.rs`](tests/unsafe_scope.rs)
 reads the sources and fails on any other `unsafe`.
 
 ## Not included

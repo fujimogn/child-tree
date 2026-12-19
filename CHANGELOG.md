@@ -30,7 +30,15 @@ The first release on crates.io. It breaks the 0.1 API; the
 - `TreeState`, with `Running`, `Unreaped` and `Empty` (#5).
 - `child_tree::tokio` with `spawn`, `spawn_with` and a `Tree` that has the
   std `Tree`'s methods under the same names (#6).
-- child-tree-windows: `Job::set_kill_on_close`.
+- `Options::windows_ctrl_break`, which makes `request_stop` send Ctrl+Break
+  to the child's console process group on Windows; off by default (#7).
+- child-tree-windows: `Job::set_kill_on_close`, `wait_exit` and
+  `send_ctrl_break`.
+- child-tree-macos: `wait_exit`, a wait for a process to exit through a
+  kqueue.
+- On macOS and Windows, `close` and `wait_timeout` wake when the child exits
+  instead of at the next backoff step: `close` of a running child is about
+  half as long on macOS and a quarter shorter on Windows (#12, #13).
 - CI on Linux x86_64 and arm64, macOS and Windows, with the cgroup scenarios
   in a delegated cgroup and a check of the MSRV (#9).
 - A test that fails on any `unsafe` outside the listed places (#10).
