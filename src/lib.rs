@@ -477,17 +477,17 @@ impl Tree {
     /// the clock, such as `Duration::MAX`, waits without a limit.
     pub fn wait_empty(&mut self, child: &mut Child, limit: Duration) -> io::Result<TreeState> {
         self.check_leader(Some(child.id()))?;
-        self.settle(child, Instant::now().checked_add(limit))
+        self.settle(child, Deadline::after(limit))
     }
 
-    fn settle(&mut self, child: &mut Child, deadline: Option<Instant>) -> io::Result<TreeState> {
+    fn settle(&mut self, child: &mut Child, mut deadline: Deadline) -> io::Result<TreeState> {
         let mut poll = Poll::new();
         loop {
             let state = self.state_of(child)?;
             if state.is_settled() {
                 return Ok(state);
             }
-            match pause(&mut poll, deadline) {
+            match pause(&mut poll, deadline.get()) {
                 Some(wait) => thread::sleep(wait),
                 None => return Ok(state),
             }
@@ -538,15 +538,11 @@ impl Tree {
             killed: None,
         };
         self.request_stop()?;
-        if self
-            .settle_tokio(child, Instant::now().checked_add(grace))
-            .await?
-            == TreeState::Running
-        {
+        if self.settle_tokio(child, Deadline::after(grace)).await? == TreeState::Running {
             stopped.forced = true;
             stopped.killed = self.inner.count();
             self.kill()?;
-            let deadline = Instant::now().checked_add(self.drain_limit.get());
+            let deadline = Deadline::after(self.drain_limit.get());
             if self.settle_tokio(child, deadline).await? == TreeState::Running {
                 return Err(drain_timeout());
             }
@@ -559,7 +555,7 @@ impl Tree {
     async fn settle_tokio(
         &mut self,
         child: &mut ::tokio::process::Child,
-        deadline: Option<Instant>,
+        mut deadline: Deadline,
     ) -> io::Result<TreeState> {
         let mut poll = Poll::new();
         loop {
@@ -567,7 +563,7 @@ impl Tree {
             if state.is_settled() {
                 return Ok(state);
             }
-            match pause(&mut poll, deadline) {
+            match pause(&mut poll, deadline.get()) {
                 Some(wait) => ::tokio::time::sleep(wait).await,
                 None => return Ok(state),
             }
@@ -580,12 +576,14 @@ impl Tree {
     pub fn close(mut self, child: &mut Child) -> io::Result<()> {
         self.check_leader(Some(child.id()))?;
         self.kill()?;
-        let deadline = Instant::now().checked_add(self.drain_limit.get());
+        let mut deadline = Deadline::after(self.drain_limit.get());
         // The leader usually goes last of the killed tree's first steps;
         // wake when it exits instead of at the next backoff step.
         // Only an unreaped leader is watched, so its PID cannot be another
         // process's by now.
         if child.try_wait()?.is_none() {
+            // Start the clock before waiting, so the wait counts toward it.
+            deadline.get();
             self.inner.wait_leader(self.drain_limit.get());
         }
         if self.settle(child, deadline)? == TreeState::Running {
@@ -600,7 +598,7 @@ impl Tree {
     pub async fn close_async(mut self, child: &mut ::tokio::process::Child) -> io::Result<()> {
         self.check_leader(child.id())?;
         self.kill()?;
-        let deadline = Instant::now().checked_add(self.drain_limit.get());
+        let deadline = Deadline::after(self.drain_limit.get());
         if self.settle_tokio(child, deadline).await? == TreeState::Running {
             return Err(drain_timeout());
         }
@@ -617,6 +615,26 @@ impl Tree {
             )),
             _ => Ok(()),
         }
+    }
+}
+
+/// A deadline `limit` from the first time it is asked for, so that a wait
+/// that ends at once never reads the clock. A limit too long to add to the
+/// clock is no deadline.
+struct Deadline {
+    limit: Duration,
+    at: Option<Option<Instant>>,
+}
+
+impl Deadline {
+    fn after(limit: Duration) -> Self {
+        Self { limit, at: None }
+    }
+
+    fn get(&mut self) -> Option<Instant> {
+        *self
+            .at
+            .get_or_insert_with(|| Instant::now().checked_add(self.limit))
     }
 }
 
