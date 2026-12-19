@@ -413,7 +413,7 @@ impl Scan {
 
     fn due(&mut self) -> bool {
         self.0 = self.0.saturating_add(1);
-        self.0.is_power_of_two() && self.0 <= 8 || self.0 % 16 == 0
+        self.0.is_power_of_two() && self.0 <= 8 || self.0.is_multiple_of(16)
     }
 }
 
