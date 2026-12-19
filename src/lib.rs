@@ -456,9 +456,12 @@ impl Tree {
         let mut poll = Poll::new();
         loop {
             let state = self.state_of(child)?;
+            if state.is_settled() {
+                return Ok(state);
+            }
             match pause(&mut poll, deadline) {
-                Some(wait) if !state.is_settled() => thread::sleep(wait),
-                _ => return Ok(state),
+                Some(wait) => thread::sleep(wait),
+                None => return Ok(state),
             }
         }
     }
@@ -533,9 +536,12 @@ impl Tree {
         let mut poll = Poll::new();
         loop {
             let state = self.state_of(child)?;
+            if state.is_settled() {
+                return Ok(state);
+            }
             match pause(&mut poll, deadline) {
-                Some(wait) if !state.is_settled() => ::tokio::time::sleep(wait).await,
-                _ => return Ok(state),
+                Some(wait) => ::tokio::time::sleep(wait).await,
+                None => return Ok(state),
             }
         }
     }
