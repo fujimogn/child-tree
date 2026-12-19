@@ -1,10 +1,17 @@
 //! Read-only macOS process observations: the members of a process group,
-//! one process's group, start time and zombie state, and how this process
-//! handles `SIGCHLD`. Each call is one system call behind a safe function.
+//! one process's group, start time and zombie state, how this process
+//! handles `SIGCHLD`, and a wait for a process to exit. Each call is one or
+//! a few system calls behind a safe function.
 
 #![cfg(target_os = "macos")]
 
-use std::{io, mem::MaybeUninit, ptr};
+use std::{
+    io,
+    mem::MaybeUninit,
+    os::fd::{FromRawFd, OwnedFd},
+    ptr,
+    time::Duration,
+};
 
 // sys/proc_info.h defines this bit in proc_bsdinfo.pbi_flags.
 const PROC_FLAG_INEXIT: u32 = 0x4;
@@ -146,5 +153,110 @@ pub fn read_sigchld() -> io::Result<SigchldDisposition> {
         Ok(SigchldDisposition::AutoReap)
     } else {
         Ok(SigchldDisposition::Waitable)
+    }
+}
+
+/// The longest wait `wait_exit` asks the kernel for at once; the kernel
+/// rejects longer timeouts, so a longer `limit` returns early.
+const LONGEST_WAIT: Duration = Duration::from_secs(100_000_000);
+
+/// Waits up to `limit` for the process `pid` to exit, without reaping it.
+/// Returns `true` once it has exited, or if it already has, and `false`
+/// when `limit` runs out first. A `limit` beyond about three years waits
+/// that long.
+///
+/// The PID must name a process that cannot be reaped and reused during the
+/// call, such as a child of this process that is not waited for meanwhile.
+#[allow(unsafe_code)]
+pub fn wait_exit(pid: i32, limit: Duration) -> io::Result<bool> {
+    let ident = usize::try_from(pid)
+        .ok()
+        .filter(|&ident| ident > 0)
+        .ok_or(io::ErrorKind::InvalidInput)?;
+    let limit = limit.min(LONGEST_WAIT);
+    let timeout = libc::timespec {
+        tv_sec: limit.as_secs() as libc::time_t,
+        tv_nsec: libc::c_long::from(limit.subsec_nanos()),
+    };
+    let change = libc::kevent {
+        ident,
+        filter: libc::EVFILT_PROC,
+        flags: libc::EV_ADD | libc::EV_ONESHOT,
+        fflags: libc::NOTE_EXIT,
+        data: 0,
+        udata: ptr::null_mut(),
+    };
+    let mut event = MaybeUninit::<libc::kevent>::zeroed();
+    // SAFETY: a descriptor returned by kqueue is owned here alone and closed
+    // by the OwnedFd. kevent reads one change and writes at most one event
+    // into a buffer of the ABI size and alignment from libc, which is read
+    // only when kevent reports it written; the timeout outlives the call.
+    let (written, event) = unsafe {
+        let queue = libc::kqueue();
+        if queue < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let _queue = OwnedFd::from_raw_fd(queue);
+        let written = libc::kevent(queue, &change, 1, event.as_mut_ptr(), 1, &timeout);
+        match written {
+            1 => (1, Some(event.assume_init())),
+            written => (written, None),
+        }
+    };
+    match (written, event) {
+        (0, _) => Ok(false),
+        (1, Some(event)) if event.flags & libc::EV_ERROR == 0 => Ok(true),
+        // The process exited and is a zombie, which accepts no new filter.
+        (1, Some(event)) if event.data == libc::ESRCH as isize => Ok(true),
+        (1, Some(event)) => Err(io::Error::from_raw_os_error(event.data as i32)),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+    use std::time::Instant;
+
+    fn pid(child: &std::process::Child) -> i32 {
+        i32::try_from(child.id()).unwrap()
+    }
+
+    #[test]
+    fn wait_exit_wakes_when_the_process_exits() {
+        let mut child = Command::new("/bin/sleep").arg("0.2").spawn().unwrap();
+        let started = Instant::now();
+        assert!(wait_exit(pid(&child), Duration::from_secs(20)).unwrap());
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert!(child.wait().unwrap().success());
+    }
+
+    #[test]
+    fn wait_exit_returns_false_at_the_limit() {
+        let mut child = Command::new("/bin/sleep").arg("20").spawn().unwrap();
+        assert!(!wait_exit(pid(&child), Duration::from_millis(100)).unwrap());
+        assert!(child.try_wait().unwrap().is_none());
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+
+    #[test]
+    fn wait_exit_sees_a_zombie_as_exited() {
+        let mut child = Command::new("/usr/bin/true").spawn().unwrap();
+        let pid = pid(&child);
+        while !pid_info(pid).unwrap().zombie {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(wait_exit(pid, Duration::from_secs(20)).unwrap());
+        child.wait().unwrap();
+    }
+
+    #[test]
+    fn wait_exit_rejects_a_pid_that_is_not_one() {
+        assert_eq!(
+            wait_exit(0, Duration::ZERO).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
     }
 }

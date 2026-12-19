@@ -344,6 +344,7 @@ pub struct Tree {
 #[derive(Clone, Debug)]
 pub struct Options {
     windows_creation_flags: u32,
+    windows_ctrl_break: bool,
     pub(crate) cgroup: linux::CgroupPolicy,
     drain_limit: Duration,
 }
@@ -352,6 +353,7 @@ impl Default for Options {
     fn default() -> Self {
         Self {
             windows_creation_flags: 0,
+            windows_ctrl_break: false,
             cgroup: linux::CgroupPolicy::default(),
             drain_limit: DRAIN_LIMIT,
         }
@@ -379,6 +381,24 @@ impl Options {
     /// `CommandExt::creation_flags`, which [`spawn`] replaces.
     pub fn windows_creation_flags(mut self, flags: u32) -> Self {
         self.windows_creation_flags = flags;
+        self
+    }
+
+    /// Whether [`Tree::request_stop`], and so [`Tree::stop`], sends
+    /// `CTRL_BREAK_EVENT` to the child's console process group on Windows.
+    /// Off by default, where the request does nothing on Windows.
+    ///
+    /// The event reaches only the members of the group that share this
+    /// process's console. A child started with `CREATE_NO_WINDOW`,
+    /// `DETACHED_PROCESS` or `CREATE_NEW_CONSOLE` (see
+    /// [`Options::windows_creation_flags`]) does not receive it, nor does a
+    /// descendant that starts a process group of its own, nor a process
+    /// still starting, which is not on the console yet: send again to reach
+    /// it. The request fails when this process has no console, as in a
+    /// service. A process without a handler for the event exits; one with a
+    /// handler may ignore it.
+    pub fn windows_ctrl_break(mut self, send: bool) -> Self {
+        self.windows_ctrl_break = send;
         self
     }
 
@@ -426,8 +446,9 @@ impl Tree {
     /// Ask the tree to stop, without waiting. On Unix this sends `SIGTERM`
     /// to the process group, and with a cgroup also to each member through a
     /// pidfd, so a member still in the group may receive it twice. Windows has
-    /// no such signal and this does nothing: ask the child itself, for
-    /// example by closing its stdin or sending a protocol message.
+    /// no such signal and by default this does nothing: ask the child itself,
+    /// for example by closing its stdin or sending a protocol message, or
+    /// opt in to Ctrl+Break with [`Options::windows_ctrl_break`].
     ///
     /// Nothing is sent once the tree has been seen settled (see
     /// [`TreeState`]), since the group's ID may have been reused.
@@ -492,7 +513,7 @@ impl Tree {
             let left = deadline.get().map_or(Duration::MAX, |deadline| {
                 deadline.saturating_duration_since(Instant::now())
             });
-            if !self.inner.wait_leader(left) {
+            if !self.inner.wait_leader(child, left) {
                 thread::sleep(wait);
             }
         }
@@ -565,7 +586,7 @@ impl Tree {
         if child.try_wait()?.is_none() {
             // Start the clock before waiting, so the wait counts toward it.
             deadline.get();
-            self.inner.wait_leader(self.drain_limit.get());
+            self.inner.wait_leader(child, self.drain_limit.get());
         }
         if self.settle(child, deadline)? == TreeState::Running {
             return Err(drain_timeout());

@@ -539,6 +539,49 @@ fn kill_pid(pid: u32) {
     let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
 }
 
+/// With `windows_ctrl_break`, `request_stop` sends Ctrl+Break to the
+/// child's group, which ends a child without a handler; without it the
+/// request does nothing. A test process without a console cannot send it.
+#[cfg(windows)]
+#[test]
+fn ctrl_break_is_sent_only_when_chosen() {
+    let (mut child, mut tree) = child_tree::spawn(&mut fixture("sleeper")).unwrap();
+    tree.request_stop().unwrap();
+    assert_eq!(
+        tree.wait_empty(&mut child, Duration::from_millis(300))
+            .unwrap(),
+        TreeState::Running
+    );
+    tree.close(&mut child).unwrap();
+
+    // The spawner and its grandchild share the group. The grandchild may
+    // still be starting when the spawner reports, and a process not yet on
+    // the console misses the event, so it is sent until the tree empties.
+    let options = Options::new().windows_ctrl_break(true);
+    let (mut child, mut tree) = child_tree::spawn_with(&mut fixture("spawner"), &options).unwrap();
+    let (_, eof) = after_marker(child.stdout.take().unwrap(), "spawned");
+    if let Err(error) = tree.request_stop() {
+        // ERROR_INVALID_HANDLE: this process has no console to send on.
+        assert_eq!(error.raw_os_error(), Some(6), "{error}");
+        eprintln!("skipped: no console ({error})");
+        tree.close(&mut child).unwrap();
+        return;
+    }
+    let until = Instant::now() + LIMIT;
+    while tree
+        .wait_empty(&mut child, Duration::from_millis(200))
+        .unwrap()
+        != TreeState::Empty
+    {
+        assert!(Instant::now() < until, "Ctrl+Break did not stop the tree");
+        tree.request_stop().unwrap();
+    }
+    eof.recv_timeout(LIMIT)
+        .expect("the grandchild kept the pipe open");
+    // STATUS_CONTROL_C_EXIT, the exit of a process without a handler.
+    assert_eq!(child.wait().unwrap().code(), Some(0xC000_013A_u32 as i32));
+}
+
 #[cfg(windows)]
 fn process_alive(pid: u32) -> bool {
     let output = Command::new("tasklist")
