@@ -43,7 +43,7 @@ pub fn spawn_with(command: &mut Command, options: &Options) -> io::Result<(Child
         Tree {
             inner: crate::Tree {
                 inner,
-                drain_limit: options.drain_limit,
+                drain_limit: crate::Limit::new(options.drain_limit),
             },
         },
     ))
@@ -150,7 +150,7 @@ impl Tree {
             stopped.forced = true;
             stopped.killed = self.inner.inner.count();
             self.kill()?;
-            let drain_limit = self.inner.drain_limit;
+            let drain_limit = self.inner.drain_limit.get();
             if self.wait_empty(child, drain_limit).await? == TreeState::Running {
                 return Err(drain_timeout());
             }
@@ -163,7 +163,7 @@ impl Tree {
     pub async fn close(mut self, child: &mut Child) -> io::Result<()> {
         self.inner.check_leader(child.id())?;
         self.kill()?;
-        let deadline = Instant::now().checked_add(self.inner.drain_limit);
+        let deadline = Instant::now().checked_add(self.inner.drain_limit.get());
         if self.settle(child, deadline).await? == TreeState::Running {
             return Err(drain_timeout());
         }
