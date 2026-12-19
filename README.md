@@ -2,8 +2,6 @@
 
 <h1>child-tree</h1>
 
-<hr>
-
 [![Latest release](https://img.shields.io/github/v/release/fujimogn/child-tree?logo=github&color=brightgreen)](https://github.com/fujimogn/child-tree/releases/latest)
 [![MSRV 1.88](https://img.shields.io/badge/MSRV-1.88-orange?logo=rust)](./Cargo.toml)
 [![Platform: Linux, macOS and Windows](https://img.shields.io/badge/Platform-Linux_%7C_macOS_%7C_Windows-blue)](#what-each-os-guarantees)
