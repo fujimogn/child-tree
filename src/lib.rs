@@ -12,11 +12,12 @@
 //! What a tree can guarantee depends on the OS and is reported at run time by
 //! [`Tree::containment`]:
 //!
-//! | | Windows (Job Object) | Linux and macOS (process group) |
-//! |---|---|---|
-//! | Descendant that leaves the group (`setsid`, `setpgid`) | stopped | not stopped |
-//! | Owner crashes | descendants stop | descendants remain |
-//! | Polite stop signal | none (ask the child, for example by closing stdin) | `SIGTERM` |
+//! | | Windows (Job Object) | Linux, delegated cgroup | Linux and macOS (process group) |
+//! |---|---|---|---|
+//! | Descendant that leaves the group (`setsid`, `setpgid`) | stopped | stopped, except in the spawn race | not stopped |
+//! | Owner crashes | descendants stop | descendants remain until `linux::sweep_stale_cgroups` | descendants remain |
+//! | Polite stop ([`Tree::request_stop`]) | none by default (ask the child, for example by closing stdin); Ctrl+Break with [`Options::windows_ctrl_break`] | `SIGTERM` to every member and to the group | `SIGTERM` to the group |
+//! | [`Containment::escapes`] | `All` | `AllExceptSpawnRace` | `NotStopped` |
 //!
 //! On every OS the child gets its own process group, so a terminal's Ctrl+C
 //! reaches only the owner, which then stops the tree. Because a new process

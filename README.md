@@ -31,7 +31,7 @@ reach the grandchildren too.
 ![On Windows the child starts suspended, joins a Job and then runs. On Linux with a delegated cgroup it moves into its own cgroup and early forks are moved after it. Elsewhere it leads a new process group. Stopping closes the Job, kills the cgroup or signals the group](docs/assets/flow-light.svg#gh-light-mode-only)
 ![On Windows the child starts suspended, joins a Job and then runs. On Linux with a delegated cgroup it moves into its own cgroup and early forks are moved after it. Elsewhere it leads a new process group. Stopping closes the Job, kills the cgroup or signals the group](docs/assets/flow-dark.svg#gh-dark-mode-only)
 
-In the [0.1.0 tests](docs/release/v0-1-0.md#verification) on Windows, Linux
+In the [0.2.0 tests](docs/release/v0-2-0.md#verification) on Windows, Linux
 and macOS, grandchildren were stopped, and descendants that left the process
 group were stopped or reported as the table below says for each OS.
 
@@ -64,6 +64,9 @@ politely and returns, `wait_empty` waits with your own limit and kills
 nothing, and `kill` kills at once. `wait_timeout` waits for the child alone;
 when it exits, its descendants may still run, and you choose what happens to
 them:
+
+![stop sends the polite request, waits up to grace, and if the tree still runs kills every member and waits up to the drain limit. After wait_timeout, a child that succeeded is detached and the rest runs on; one that failed or ran out of time is closed](docs/assets/steps-light.svg#gh-light-mode-only)
+![stop sends the polite request, waits up to grace, and if the tree still runs kills every member and waits up to the drain limit. After wait_timeout, a child that succeeded is detached and the rest runs on; one that failed or ran out of time is closed](docs/assets/steps-dark.svg#gh-dark-mode-only)
 
 ```rust
 use std::{process::Command, time::Duration};
@@ -231,8 +234,8 @@ Fixed values, which cannot be changed:
 
 - Polling while waiting starts at 50 µs and doubles up to 10 ms.
 - While only live members are left in a process group, the check for a group
-  of zombies runs at most once per backoff step, from 1 ms up to 100 ms, since
-  on Linux it reads every process.
+  of zombies, which on Linux reads every process, runs on the 1st, 2nd, 4th
+  and 8th look at the tree and then on every 16th.
 - After moving the child into a cgroup, stray group members are moved in up
   to 8 rounds.
 - Tree cgroups are named `child-tree-<pid>-<start>-<n>`.
@@ -241,38 +244,43 @@ If you need one of these to change, please open an issue.
 
 ## What it costs
 
-Wall time with [`examples/latency.rs`](examples/latency.rs): a release build,
-200 spawns of `true`, p50 (p90), no A/A run.
+Wall time with [`examples/latency.rs`](examples/latency.rs) on 0.2.0: a
+release build, 200 spawns of `true` per run, p50 (p90), two runs each; where
+the runs differ, both are shown.
 
 | | `spawn` | `close` | std `spawn` | std `kill` + `wait` |
 | --- | ---: | ---: | ---: | ---: |
-| Linux, process group | 157 µs (326) | 115 µs (179) | 145 µs (225) | 106 µs (160) |
-| Linux, cgroup | 383 µs (707) | 278 µs (638) | 145 µs (225) | 106 µs (160) |
-| macOS, process group | 1.56 ms (1.83) | 83 µs (89) | 1.54 ms (1.70) | 25 µs (30) |
-| Windows, Job | 23 ms (26) | 1.1 ms (1.2) | 1.4 ms (1.8) | 0.44 ms (0.58) |
+| Linux, process group | 99 µs (121–126) | 77–78 µs (92–96) | 105–106 µs (130–134) | 78 µs (97–105) |
+| Linux, cgroup | 218 µs (252–256) | 150–153 µs (181–184) | 105–106 µs (130–134) | 78 µs (97–105) |
+| macOS, process group | 445–458 µs (526–537) | 45–47 µs (87–92) | 443–482 µs (538–595) | 38–43 µs (54–62) |
+| Windows, Job | 4.3–5.0 ms (5.0–6.0) | 0.47–0.56 ms (0.57–0.75) | 4.4–5.4 ms (5.2–6.7) | 0.47–0.61 ms (0.56–0.76) |
 
+- On Windows, `spawn` costs about what std's does. Up to 0.1.0 it took a
+  snapshot of every thread in the system to resume the suspended child, about
+  16 times std's; 0.1.1 walks only the child's threads, and the p50 of
+  `spawn` fell from 21.6 ms to 1.64 ms, measured phase by phase in
+  [docs/measurements/windows-spawn.md](docs/measurements/windows-spawn.md).
 - On Linux with a cgroup, `spawn` looks for early forks only among the
   processes in your cgroup and the tree's, so its cost no longer grows with
   the number of processes on the machine. Up to 0.1.0 it scanned all of
   `/proc`, which took 24 ms at 4,530 processes. With 4,555 processes, one
-  spawn and close now runs 99.6% fewer instructions than in 0.1.0 (instruction
-  counts with `perf stat`, not the wall times above):
+  spawn and close in 0.1.1 ran 99.6% fewer instructions than in 0.1.0
+  (instruction counts with `perf stat`, not the wall times above):
 
   ![Instructions for 200 spawns and closes with 4,555 processes: 27,659,138,594 in 0.1.0, 110,529,917 in 0.1.1](docs/assets/release/v0-1-1-spawn-4555-light.svg#gh-light-mode-only)
   ![Instructions for 200 spawns and closes with 4,555 processes: 27,659,138,594 in 0.1.0, 110,529,917 in 0.1.1](docs/assets/release/v0-1-1-spawn-4555-dark.svg#gh-dark-mode-only)
 
-  `close` includes waiting for the child to exit, so it is longer when the
-  child is closed right after `spawn`. The record is in
+  The record is in
   [docs/measurements/linux-cgroup-spawn.md](docs/measurements/linux-cgroup-spawn.md).
-- On Windows, `spawn` is about 16 times slower than std's. The likely cause is
-  the system-wide thread snapshot used to resume the suspended child; this has
-  not been measured phase by phase yet.
+- `close` includes waiting for the child to exit. On macOS and Windows it
+  wakes when the child exits, as with a pidfd on Linux; the
+  [0.2.0 release notes](docs/release/v0-2-0.md#performance) compare it with
+  0.1.1.
 
-Conditions for the wall-time table: Linux 7.3 x86_64 VM (measured on 0.1.1),
-Apple M5 Pro on macOS and a Windows x86_64 PC (measured on 0.1.0); Rust
-1.100.1; ordinary load, so the numbers are indicative. The figure counts
-instructions with `perf stat` in a different program, 3 runs per version, with
-an A/A run; see the record.
+Conditions for the table: Linux 7.3 x86_64 VM with 32 vCPU, Apple M5 Pro on
+macOS 27.3, and a Windows 11 x86_64 VM run at below-normal priority, one run
+at a time; Rust 1.100.1; ordinary load, so the numbers are indicative, and
+Windows varies most between runs.
 
 ## Crates in this repository
 
