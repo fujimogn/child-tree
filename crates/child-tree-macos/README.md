@@ -12,6 +12,15 @@ tree and to tell a group left with only zombies.
 - `wait_exit` waits with a limit for a process to exit, without reaping it,
   through a kqueue.
 
+```rust
+use std::{process::Command, time::Duration};
+
+let child = Command::new("worker").spawn()?;
+let pid = child.id() as i32;
+let info = child_tree_macos::pid_info(pid)?; // group, start time, zombie
+let exited = child_tree_macos::wait_exit(pid, Duration::from_secs(5))?;
+```
+
 The crate builds to nothing on other OSes. `unsafe` is limited to the system
 calls behind these functions.
 

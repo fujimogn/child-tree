@@ -17,6 +17,17 @@ own.
 - `wait_exit` waits with a limit for a process to exit, without reaping it.
 - `send_ctrl_break` sends Ctrl+Break to a console process group.
 
+```rust
+use std::{os::windows::process::CommandExt, process::Command};
+use child_tree_windows::{Job, SPAWN_FLAGS};
+
+let job = Job::new_kill_on_close()?;
+let mut child = Command::new("worker").creation_flags(SPAWN_FLAGS).spawn()?;
+job.adopt(&child)?; // in the job, then resumed
+job.terminate(1)?; // the child and every descendant
+child.wait()?;
+```
+
 The crate builds to nothing on other OSes. `unsafe` is limited to the system
 calls behind these functions.
 

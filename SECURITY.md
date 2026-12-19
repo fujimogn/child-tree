@@ -18,7 +18,9 @@ processes outside the tree it holds.
   a process found by PID is pinned and its start time compared before it is
   moved or signalled.
 - Both Unix backends also signal the process group, and stop doing so once the
-  group has been seen empty. A group ID reused between two checks is a known
+  group has been seen empty, or holding only zombies (`TreeState::Unreaped`):
+  once the zombies are reaped, the group's ID may be reused, so a settled
+  tree never signals again. A group ID reused between two checks is a known
   limit; see [Process groups and reused PIDs](README.md#what-each-os-guarantees) in the README.
 
 A way to make child-tree signal, kill or adopt a process outside its tree, or

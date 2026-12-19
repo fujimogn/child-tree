@@ -2,9 +2,9 @@
 //!
 //! A [`Job`] is created with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`: when its
 //! handle closes, including when the owning process dies, every process in
-//! the job is terminated. Spawn the child with `CREATE_SUSPENDED`, then call
-//! [`Job::adopt`] so that the child cannot create a descendant
-//! before it belongs to the job.
+//! the job is terminated. Spawn the child with [`SPAWN_FLAGS`], then call
+//! [`Job::adopt`], which resumes it, so that the child cannot create a
+//! descendant before it belongs to the job.
 
 #![cfg(windows)]
 
