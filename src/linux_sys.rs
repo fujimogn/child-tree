@@ -63,17 +63,31 @@ pub(crate) struct StatReader {
 
 impl StatReader {
     pub(crate) fn read(&mut self, pid: i32) -> Option<Stat> {
-        use std::{fmt::Write as _, io::Read as _};
+        use std::fmt::Write as _;
         #[cfg(test)]
         STAT_READS.with(|reads| reads.set(reads.get() + 1));
         self.path.clear();
         let _ = write!(self.path, "/proc/{pid}/stat");
-        self.text.clear();
-        fs::File::open(&self.path)
-            .ok()?
-            .read_to_end(&mut self.text)
-            .ok()?;
+        read_small(&self.path, &mut self.text).ok()?;
         parse_stat(&self.text)
+    }
+}
+
+/// Read a small file of procfs or cgroupfs whole into `buffer`. These files
+/// report no useful size, so none is asked for: the file is read into
+/// spare capacity until a read returns nothing, which for these files takes
+/// one read for the data and one for the end.
+pub(crate) fn read_small(path: impl rustix::path::Arg, buffer: &mut Vec<u8>) -> io::Result<()> {
+    use rustix::fs::{Mode, OFlags, open};
+    buffer.clear();
+    let file = open(path, OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty())?;
+    loop {
+        if buffer.capacity() - buffer.len() < 256 {
+            buffer.reserve(4096);
+        }
+        if rustix::io::read(&file, rustix::buffer::spare_capacity(buffer))? == 0 {
+            return Ok(());
+        }
     }
 }
 
@@ -402,7 +416,11 @@ impl Cgroup {
     }
 
     fn holds(&self, pid: Pid) -> bool {
-        let Ok(text) = fs::read_to_string(format!("/proc/{}/cgroup", pid.as_raw_nonzero())) else {
+        let mut text = Vec::new();
+        if read_small(format!("/proc/{}/cgroup", pid.as_raw_nonzero()), &mut text).is_err() {
+            return false;
+        }
+        let Ok(text) = std::str::from_utf8(&text) else {
             return false;
         };
         text.lines()
@@ -522,15 +540,24 @@ fn descendants(root: i32, candidates: &[i32]) -> Vec<(i32, u64)> {
 }
 
 fn populated(path: &Path) -> io::Result<bool> {
-    let events = match fs::read_to_string(path.join("cgroup.events")) {
+    let mut events = Vec::new();
+    match read_small(path.join("cgroup.events"), &mut events) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
         result => result?,
-    };
-    Ok(events.lines().any(|line| line == "populated 1"))
+    }
+    Ok(events
+        .split(|&byte| byte == b'\n')
+        .any(|line| line == b"populated 1"))
 }
 
+/// Remove the cgroup at `path`. `Ok(false)` leaves a busy cgroup.
 fn remove(path: &Path) -> io::Result<bool> {
-    // Children first: a member may have created its own cgroups.
+    // Most trees have no cgroups of their own below them: try the cgroup
+    // alone first, and remove its children only when it is busy.
+    if let Some(removed) = try_remove(path)? {
+        return Ok(removed);
+    }
+    // A member may have created its own cgroups: children first.
     if let Ok(entries) = fs::read_dir(path) {
         for entry in entries.flatten() {
             if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
@@ -538,23 +565,48 @@ fn remove(path: &Path) -> io::Result<bool> {
             }
         }
     }
+    Ok(try_remove(path)?.unwrap_or(false))
+}
+
+/// `Some(true)` once removed or gone, `None` while busy.
+fn try_remove(path: &Path) -> io::Result<Option<bool>> {
     match fs::remove_dir(path) {
-        Ok(()) => Ok(true),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(true),
-        Err(error) if error.raw_os_error() == Some(Errno::BUSY.raw_os_error()) => Ok(false),
+        Ok(()) => Ok(Some(true)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Some(true)),
+        Err(error) if error.raw_os_error() == Some(Errno::BUSY.raw_os_error()) => Ok(None),
         Err(error) => Err(error),
     }
 }
 
 /// The processes directly in the cgroup at `path`.
 fn read_procs(path: &Path, members: &mut Vec<i32>) {
-    if let Ok(procs) = fs::read_to_string(path.join("cgroup.procs")) {
-        members.extend(procs.lines().filter_map(|line| line.parse::<i32>().ok()));
+    let mut procs = Vec::new();
+    if read_small(path.join("cgroup.procs"), &mut procs).is_ok() {
+        members.extend(
+            procs
+                .split(|&byte| byte == b'\n')
+                .filter_map(|line| std::str::from_utf8(line).ok()?.parse::<i32>().ok()),
+        );
     }
+}
+
+/// Whether the cgroup at `path` has cgroups below it, from `cgroup.stat`;
+/// true when that cannot be read.
+fn has_descendants(path: &Path) -> bool {
+    let mut stat = Vec::new();
+    if read_small(path.join("cgroup.stat"), &mut stat).is_err() {
+        return true;
+    }
+    !stat
+        .split(|&byte| byte == b'\n')
+        .any(|line| line == b"nr_descendants 0")
 }
 
 fn collect_members(path: &Path, members: &mut Vec<i32>) {
     read_procs(path, members);
+    if !has_descendants(path) {
+        return;
+    }
     if let Ok(entries) = fs::read_dir(path) {
         for entry in entries.flatten() {
             if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
