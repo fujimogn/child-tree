@@ -486,7 +486,7 @@ impl Tree {
             // Where the leader can be watched, wake when it exits; the
             // backoff is the fallback. The leader is not reaped yet, so its
             // PID cannot be another process's.
-            let left = deadline.map_or(Duration::MAX, |deadline| {
+            let left = deadline.get().map_or(Duration::MAX, |deadline| {
                 deadline.saturating_duration_since(Instant::now())
             });
             if !self.inner.wait_leader(left) {
