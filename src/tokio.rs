@@ -14,8 +14,10 @@
 //! # }
 //! ```
 //!
-//! A wait that is cancelled, by dropping its future, leaves the tree held
-//! and usable: nothing is killed, and the tree can be waited on again.
+//! A wait on `&mut self` that is cancelled, by dropping its future, leaves
+//! the tree held and usable: nothing is killed, and the tree can be waited
+//! on again. [`Tree::close`] takes the tree, so cancelling it drops the tree,
+//! which kills what is left without waiting.
 
 use std::{
     io,
@@ -88,10 +90,21 @@ impl Tree {
         limit: Duration,
     ) -> io::Result<Option<ExitStatus>> {
         self.inner.check_leader(child.id())?;
-        // A limit too long for the clock waits without one, as in tokio.
-        match ::tokio::time::timeout(limit, child.wait()).await {
-            Ok(status) => status.map(Some),
-            Err(_) => Ok(None),
+        // tokio's `Child::wait` drops the child's stdin before it waits; the
+        // std `wait_timeout` leaves it open, so this polls `try_wait` instead.
+        let deadline = Instant::now().checked_add(limit);
+        let mut poll = Poll::new();
+        loop {
+            if let Some(status) = child.try_wait()? {
+                // As in the std `wait_timeout`: settle an emptied group while
+                // the leader's exit is fresh.
+                self.inner.inner.state()?;
+                return Ok(Some(status));
+            }
+            let Some(wait) = pause(&mut poll, deadline) else {
+                return Ok(None);
+            };
+            ::tokio::time::sleep(wait).await;
         }
     }
 

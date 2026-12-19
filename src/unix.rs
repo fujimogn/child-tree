@@ -228,6 +228,12 @@ impl Tree {
         self.signal(Signal::TERM)
     }
 
+    /// What the group was settled as, for tests.
+    #[cfg(test)]
+    pub(crate) fn settled(&self) -> Option<TreeState> {
+        self.settled
+    }
+
     /// The state of the tree once its leader has been reaped.
     pub(crate) fn state(&mut self) -> io::Result<TreeState> {
         self.refresh_ledger();
@@ -272,7 +278,14 @@ impl Tree {
         if !self.scan.due() {
             return Ok(TreeState::Running);
         }
-        match group_zombies(self.group.as_raw_nonzero().get()) {
+        let group = self.group.as_raw_nonzero().get();
+        // A scan reads each member at a different moment, so it is not a
+        // snapshot: a member that forks while the scan passes may be missed.
+        // Settling is final, so a second scan must agree.
+        match group_zombies(group)
+            .filter(|&zombies| zombies)
+            .and(group_zombies(group))
+        {
             Some(true) => {
                 self.settled = Some(TreeState::Unreaped);
                 Ok(TreeState::Unreaped)
