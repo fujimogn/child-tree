@@ -138,7 +138,7 @@ impl Tree {
             observed: self.inner.inner.count(),
             killed: None,
         };
-        // As in the std `stop`: a request that cannot be sent is skipped.
+        // As in the std `stop`: a request that fails, on any OS, is skipped.
         let grace = if self.request_stop().is_ok() {
             grace
         } else {

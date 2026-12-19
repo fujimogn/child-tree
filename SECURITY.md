@@ -15,8 +15,9 @@ processes outside the tree it holds.
 - On Windows the tree is a Job Object, and only processes in that job are
   terminated. Ctrl+Break, when chosen, reaches the child's console process
   group, not the job: a process on that group and console outside the job
-  receives it too. It is sent only while the child is alive and held by a
-  handle, so its PID cannot have been reused.
+  receives it too. Just before sending, the tree checks that the child is
+  still alive; it holds a handle to the child, so the PID that names the
+  group cannot have been reused.
 - On Linux with a delegated cgroup, members are signalled through pidfds, and
   a process found by PID is pinned and its start time compared before it is
   moved or signalled.

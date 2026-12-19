@@ -31,8 +31,10 @@ The first release on crates.io. It breaks the 0.1 API; the
 - `child_tree::tokio` with `spawn`, `spawn_with` and a `Tree` that has the
   std `Tree`'s methods under the same names (#6).
 - `Options::windows_ctrl_break`, which makes `request_stop` send Ctrl+Break
-  to the child's console process group on Windows while the child is alive;
-  off by default. When it cannot be sent, `stop` kills at once (#7).
+  to the child's console process group on Windows, after checking that the
+  child is still alive; off by default (#7).
+- `stop` kills at once, without waiting for the grace period, when the
+  polite request fails, on any OS (#7).
 - child-tree-windows: `Job::set_kill_on_close`, `wait_exit` and
   `send_ctrl_break`; `adopt_tokio_child` returns a duplicate of the child's
   handle, and `AdoptError::Hold` reports a failure to duplicate it.
