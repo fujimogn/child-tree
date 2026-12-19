@@ -166,6 +166,7 @@ fn child_tree_macos_keeps_unsafe_to_its_system_calls() {
         site("block", "group_members"),
         site("block", "pid_info"),
         site("block", "read_sigchld"),
+        site("block", "wait_exit"),
     ];
     expected.sort();
     assert_eq!(sites("crates/child-tree-macos/src/lib.rs"), expected);

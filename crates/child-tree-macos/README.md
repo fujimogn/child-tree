@@ -8,6 +8,8 @@ does not depend on it; child-tree itself uses process groups on macOS.
 - `pid_info` reads one process's group, start time and zombie state; the start
   time tells a reused PID apart.
 - `read_sigchld` reports how this process handles `SIGCHLD`.
+- `wait_exit` waits with a limit for a process to exit, without reaping it,
+  through a kqueue.
 
 The crate builds to nothing on other OSes. `unsafe` is limited to the system
 calls behind these functions.

@@ -589,7 +589,11 @@ impl Tree {
             });
             poll(&mut [PollFd::new(&pidfd, PollFlags::IN)], Some(&timeout)).is_ok()
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "macos")]
+        {
+            child_tree_macos::wait_exit(self.group.as_raw_nonzero().get(), limit).is_ok()
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
             let _ = limit;
             false
