@@ -43,8 +43,7 @@ mod sys;
 #[path = "windows.rs"]
 mod sys;
 
-/// How long [`Tree::stop`] and [`Tree::close`] wait for a killed tree to
-/// empty before reporting `TimedOut`.
+/// The default of [`Options::drain_limit`].
 const DRAIN_LIMIT: Duration = Duration::from_secs(5);
 
 /// Waits between emptiness checks: short at first, since a killed tree
@@ -254,21 +253,42 @@ pub struct Stopped {
 #[derive(Debug)]
 pub struct Tree {
     inner: sys::Tree,
+    drain_limit: Duration,
 }
 
 /// How to spawn a tree. Each setting applies only on the OS it names and is
 /// ignored elsewhere, so one value serves every OS.
-#[derive(Clone, Debug, Default)]
-#[non_exhaustive]
+#[derive(Clone, Debug)]
 pub struct Options {
     windows_creation_flags: u32,
     pub(crate) cgroup: linux::CgroupPolicy,
+    drain_limit: Duration,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            windows_creation_flags: 0,
+            cgroup: linux::CgroupPolicy::default(),
+            drain_limit: DRAIN_LIMIT,
+        }
+    }
 }
 
 impl Options {
-    /// The defaults: no extra flags.
+    /// The defaults: no extra flags, [`linux::CgroupPolicy::Auto`], and a
+    /// drain limit of 5 seconds.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// How long [`Tree::stop`] and [`Tree::close`] wait for a killed tree to
+    /// empty before reporting `TimedOut`. The default is 5 seconds. A limit
+    /// too long to add to the clock, such as `Duration::MAX`, waits without
+    /// a limit.
+    pub fn drain_limit(mut self, limit: Duration) -> Self {
+        self.drain_limit = limit;
+        self
     }
 
     /// Windows creation flags to add to child-tree's own (suspended start and
@@ -300,7 +320,13 @@ pub fn spawn(command: &mut Command) -> io::Result<(Child, Tree)> {
 /// [`spawn`] with explicit [`Options`].
 pub fn spawn_with(command: &mut Command, options: &Options) -> io::Result<(Child, Tree)> {
     let (child, inner) = sys::spawn(command, options)?;
-    Ok((child, Tree { inner }))
+    Ok((
+        child,
+        Tree {
+            inner,
+            drain_limit: options.drain_limit,
+        },
+    ))
 }
 
 /// [`spawn`] for a tokio command.
@@ -318,7 +344,13 @@ pub fn spawn_tokio_with(
     options: &Options,
 ) -> io::Result<(tokio::process::Child, Tree)> {
     let (child, inner) = sys::spawn_tokio(command, options)?;
-    Ok((child, Tree { inner }))
+    Ok((
+        child,
+        Tree {
+            inner,
+            drain_limit: options.drain_limit,
+        },
+    ))
 }
 
 impl Tree {
@@ -398,10 +430,10 @@ impl Tree {
         stopped.forced = true;
         stopped.killed = self.inner.count();
         self.inner.kill()?;
-        let deadline = Instant::now() + DRAIN_LIMIT;
+        let deadline = Instant::now().checked_add(self.drain_limit);
         let mut poll = Poll::new();
         while !self.state(child)?.is_settled() {
-            if Instant::now() >= deadline {
+            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
                 return Err(drain_timeout());
             }
             thread::sleep(poll.next());
@@ -442,10 +474,10 @@ impl Tree {
         stopped.forced = true;
         stopped.killed = self.inner.count();
         self.inner.kill()?;
-        let deadline = Instant::now() + DRAIN_LIMIT;
+        let deadline = Instant::now().checked_add(self.drain_limit);
         let mut poll = Poll::new();
         while !self.state_tokio(child)?.is_settled() {
-            if Instant::now() >= deadline {
+            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
                 return Err(drain_timeout());
             }
             tokio::time::sleep(poll.next()).await;
@@ -458,17 +490,17 @@ impl Tree {
     pub fn close(mut self, child: &mut Child) -> io::Result<()> {
         self.check_leader(Some(child.id()))?;
         self.inner.kill()?;
-        let deadline = Instant::now() + DRAIN_LIMIT;
+        let deadline = Instant::now().checked_add(self.drain_limit);
         // The leader usually goes last of the killed tree's first steps;
         // wake when it exits instead of at the next backoff step.
         // Only an unreaped leader is watched, so its PID cannot be another
         // process's by now.
         if child.try_wait()?.is_none() {
-            self.inner.wait_leader(DRAIN_LIMIT);
+            self.inner.wait_leader(self.drain_limit);
         }
         let mut poll = Poll::new();
         while !self.state(child)?.is_settled() {
-            if Instant::now() >= deadline {
+            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
                 return Err(drain_timeout());
             }
             thread::sleep(poll.next());
@@ -482,10 +514,10 @@ impl Tree {
     pub async fn close_async(mut self, child: &mut tokio::process::Child) -> io::Result<()> {
         self.check_leader(child.id())?;
         self.inner.kill()?;
-        let deadline = Instant::now() + DRAIN_LIMIT;
+        let deadline = Instant::now().checked_add(self.drain_limit);
         let mut poll = Poll::new();
         while !self.state_tokio(child)?.is_settled() {
-            if Instant::now() >= deadline {
+            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
                 return Err(drain_timeout());
             }
             tokio::time::sleep(poll.next()).await;
@@ -511,4 +543,23 @@ fn drain_timeout() -> io::Error {
         io::ErrorKind::TimedOut,
         "the killed tree did not empty in time",
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The drain limit defaults to 5 seconds and reaches the tree that
+    /// `spawn_with` returns, where `stop` and `close` read it.
+    #[test]
+    fn drain_limit_reaches_the_tree() {
+        assert_eq!(Options::new().drain_limit, Duration::from_secs(5));
+        let limit = Duration::from_millis(1234);
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command.arg("--list").stdout(std::process::Stdio::null());
+        let (mut child, tree) =
+            spawn_with(&mut command, &Options::new().drain_limit(limit)).unwrap();
+        assert_eq!(tree.drain_limit, limit);
+        tree.close(&mut child).unwrap();
+    }
 }
