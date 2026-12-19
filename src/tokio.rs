@@ -138,7 +138,12 @@ impl Tree {
             observed: self.inner.inner.count(),
             killed: None,
         };
-        self.request_stop()?;
+        // As in the std `stop`: a request that cannot be sent is skipped.
+        let grace = if self.request_stop().is_ok() {
+            grace
+        } else {
+            Duration::ZERO
+        };
         if self.wait_empty(child, grace).await? == TreeState::Running {
             stopped.forced = true;
             stopped.killed = self.inner.inner.count();

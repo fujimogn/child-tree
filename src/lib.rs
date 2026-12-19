@@ -395,9 +395,12 @@ impl Options {
     /// [`Options::windows_creation_flags`]) does not receive it, nor does a
     /// descendant that starts a process group of its own, nor a process
     /// still starting, which is not on the console yet: send again to reach
-    /// it. The request fails when this process has no console, as in a
-    /// service. A process without a handler for the event exits; one with a
-    /// handler may ignore it.
+    /// it. The group is named by the child's PID, so the event is sent only
+    /// while the child is alive and the tree holds a process: members left
+    /// after the child exits do not receive it. The request fails when this
+    /// process has no console, as in a service; `stop` then skips it and
+    /// kills at once. A process without a handler for the event exits; one
+    /// with a handler may ignore it.
     pub fn windows_ctrl_break(mut self, send: bool) -> Self {
         self.windows_ctrl_break = send;
         self
@@ -549,6 +552,9 @@ impl Tree {
     /// a wait up to [`Options::drain_limit`]. Fails with `TimedOut` if the
     /// killed tree does not settle within the drain limit. A `grace` too long
     /// to add to the clock, such as `Duration::MAX`, waits without a limit.
+    /// If the request cannot be sent, as Ctrl+Break when this process has no
+    /// console, `stop` does not wait for `grace` and kills at once; calling
+    /// [`Tree::request_stop`] directly reports that error instead.
     ///
     /// Call the steps directly to choose another order, for example to wait
     /// for a protocol message without sending `SIGTERM`.
@@ -560,7 +566,13 @@ impl Tree {
             observed: self.inner.count(),
             killed: None,
         };
-        self.request_stop()?;
+        // A request that cannot be sent, such as Ctrl+Break without a
+        // console, is skipped: nothing is waited for, and the tree is killed.
+        let grace = if self.request_stop().is_ok() {
+            grace
+        } else {
+            Duration::ZERO
+        };
         if self.wait_empty(child, grace)? == TreeState::Running {
             stopped.forced = true;
             stopped.killed = self.inner.count();
