@@ -379,6 +379,14 @@ impl Tree {
                 self.settled = Some(TreeState::Empty);
                 Ok(())
             }
+            // macOS refuses a signal to a group of zombies: nothing is left
+            // to stop. The group is not settled, since the leader may be one
+            // of them and still unreaped.
+            Err(rustix::io::Errno::PERM)
+                if group_zombies(self.group.as_raw_nonzero().get()) == Some(true) =>
+            {
+                Ok(())
+            }
             Err(error) => Err(error.into()),
         }
     }
