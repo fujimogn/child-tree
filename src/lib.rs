@@ -407,6 +407,41 @@ impl Tree {
         self.inner.state()
     }
 
+    /// Wait up to `limit` for the leader alone to exit, and reap it. Returns
+    /// its status, or `None` when the limit ran out. The rest of the tree is
+    /// not touched: when the leader exits, its descendants may still run.
+    /// Then choose: [`Tree::close`] stops them, [`Tree::detach`] leaves them
+    /// running. A `limit` too long to add to the clock, such as
+    /// `Duration::MAX`, waits without a limit.
+    ///
+    /// The shape follows the unstable `std::process::Child::wait_timeout`.
+    pub fn wait_timeout(
+        &mut self,
+        child: &mut Child,
+        limit: Duration,
+    ) -> io::Result<Option<ExitStatus>> {
+        self.check_leader(Some(child.id()))?;
+        let deadline = Instant::now().checked_add(limit);
+        let mut poll = Poll::new();
+        loop {
+            if let Some(status) = child.try_wait()? {
+                return Ok(Some(status));
+            }
+            let Some(wait) = pause(&mut poll, deadline) else {
+                return Ok(None);
+            };
+            // Where the leader can be watched, wake when it exits; the
+            // backoff is the fallback. The leader is not reaped yet, so its
+            // PID cannot be another process's.
+            let left = deadline.map_or(Duration::MAX, |deadline| {
+                deadline.saturating_duration_since(Instant::now())
+            });
+            if !self.inner.wait_leader(left) {
+                thread::sleep(wait);
+            }
+        }
+    }
+
     /// Wait up to `limit` for the tree to settle: for the leader to be
     /// reaped and no member to be alive. Returns the last state seen, which
     /// is [`TreeState::Running`] when the limit ran out; nothing is killed,

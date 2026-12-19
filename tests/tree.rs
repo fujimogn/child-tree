@@ -431,3 +431,34 @@ fn wait_empty_returns_once_settled() {
     );
     assert!(started.elapsed() < LIMIT);
 }
+
+/// `wait_timeout` waits for the leader alone: it returns the leader's
+/// status while the grandchild keeps running.
+#[test]
+fn wait_timeout_returns_when_the_leader_exits() {
+    let (mut child, mut tree) = child_tree::spawn(&mut fixture("spawn_and_exit")).unwrap();
+    let (_, eof) = after_marker(child.stdout.take().unwrap(), "spawned");
+    let status = tree.wait_timeout(&mut child, LIMIT).unwrap();
+    assert!(status.is_some_and(|status| status.success()), "{status:?}");
+    assert!(
+        eof.recv_timeout(Duration::from_millis(200)).is_err(),
+        "the grandchild was stopped"
+    );
+    assert_eq!(tree.state(&mut child).unwrap(), TreeState::Running);
+    tree.close(&mut child).unwrap();
+    eof.recv_timeout(LIMIT)
+        .expect("grandchild kept the pipe open");
+}
+
+/// `wait_timeout` returns `None` when its limit runs out and kills nothing.
+#[test]
+fn wait_timeout_returns_none_at_the_limit() {
+    let (mut child, mut tree) = child_tree::spawn(&mut fixture("sleeper")).unwrap();
+    let limit = Duration::from_millis(200);
+    let started = Instant::now();
+    assert_eq!(tree.wait_timeout(&mut child, limit).unwrap(), None);
+    assert!(started.elapsed() >= limit);
+    assert!(started.elapsed() < LIMIT);
+    assert_eq!(tree.state(&mut child).unwrap(), TreeState::Running);
+    tree.close(&mut child).unwrap();
+}

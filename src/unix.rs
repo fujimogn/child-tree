@@ -546,9 +546,9 @@ mod tests {
 
 impl Tree {
     /// Wait up to `limit` for the leader to exit, waking as soon as it does.
-    /// The caller has checked that the leader is not reaped yet. Returns at
-    /// once where the leader cannot be watched.
-    pub(crate) fn wait_leader(&self, limit: std::time::Duration) {
+    /// The caller has checked that the leader is not reaped yet. Returns
+    /// false at once where the leader cannot be watched.
+    pub(crate) fn wait_leader(&self, limit: std::time::Duration) -> bool {
         #[cfg(target_os = "linux")]
         {
             use rustix::{
@@ -556,15 +556,18 @@ impl Tree {
                 process::{PidfdFlags, pidfd_open},
             };
             let Ok(pidfd) = pidfd_open(self.group, PidfdFlags::empty()) else {
-                return;
+                return false;
             };
             let timeout = Timespec::try_from(limit).unwrap_or(Timespec {
                 tv_sec: i64::MAX,
                 tv_nsec: 0,
             });
-            let _ = poll(&mut [PollFd::new(&pidfd, PollFlags::IN)], Some(&timeout));
+            poll(&mut [PollFd::new(&pidfd, PollFlags::IN)], Some(&timeout)).is_ok()
         }
         #[cfg(not(target_os = "linux"))]
-        let _ = limit;
+        {
+            let _ = limit;
+            false
+        }
     }
 }

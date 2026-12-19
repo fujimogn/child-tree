@@ -29,8 +29,10 @@ pub(crate) struct Tree {
 }
 
 impl Tree {
-    /// The backoff in `close` is short enough on Windows; nothing to watch.
-    pub(crate) fn wait_leader(&self, _limit: std::time::Duration) {}
+    /// The backoff is short enough on Windows; nothing to watch.
+    pub(crate) fn wait_leader(&self, _limit: std::time::Duration) -> bool {
+        false
+    }
 }
 
 pub(crate) fn spawn(command: &mut Command, options: &Options) -> io::Result<(Child, Tree)> {
