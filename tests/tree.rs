@@ -353,3 +353,78 @@ fn stop_counts_the_members() {
     eof.recv_timeout(LIMIT)
         .expect("grandchild kept the pipe open");
 }
+
+/// A child that ignores the polite request: on Unix it traps `SIGTERM`, on
+/// Windows, where the request sends nothing, it sleeps with a grandchild.
+/// Returns once it is ready.
+fn ignoring_the_request() -> (Child, Tree, mpsc::Receiver<()>) {
+    #[cfg(unix)]
+    let (mut command, marker) = {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "trap '' TERM; echo ignoring; exec sleep 3600"]);
+        command.stdout(Stdio::piped());
+        (command, "ignoring")
+    };
+    #[cfg(windows)]
+    let (mut command, marker) = (fixture("spawner"), "spawned");
+    let (mut child, tree) = child_tree::spawn(&mut command).unwrap();
+    let (_, eof) = after_marker(child.stdout.take().unwrap(), marker);
+    (child, tree, eof)
+}
+
+/// `wait_empty` returns `Running` when its limit runs out and kills nothing.
+#[test]
+fn wait_empty_returns_at_the_limit_without_killing() {
+    let (mut child, mut tree) = child_tree::spawn(&mut fixture("spawner")).unwrap();
+    let (_, eof) = after_marker(child.stdout.take().unwrap(), "spawned");
+    let started = Instant::now();
+    let limit = Duration::from_millis(200);
+    assert_eq!(
+        tree.wait_empty(&mut child, limit).unwrap(),
+        TreeState::Running
+    );
+    assert!(started.elapsed() >= limit);
+    assert!(child.try_wait().unwrap().is_none(), "the leader was stopped");
+    assert!(
+        eof.recv_timeout(Duration::from_millis(200)).is_err(),
+        "the grandchild was stopped"
+    );
+    tree.close(&mut child).unwrap();
+    eof.recv_timeout(LIMIT)
+        .expect("grandchild kept the pipe open");
+}
+
+/// `request_stop` only asks: a child that ignores it keeps running until
+/// `kill`, and `wait_empty` then sees the tree settle.
+#[test]
+fn request_stop_does_not_kill() {
+    let (mut child, mut tree, eof) = ignoring_the_request();
+    tree.request_stop().unwrap();
+    assert_eq!(
+        tree.wait_empty(&mut child, Duration::from_millis(300))
+            .unwrap(),
+        TreeState::Running
+    );
+    assert!(child.try_wait().unwrap().is_none(), "the request killed");
+    tree.kill().unwrap();
+    assert_eq!(
+        tree.wait_empty(&mut child, LIMIT).unwrap(),
+        TreeState::Empty
+    );
+    eof.recv_timeout(LIMIT)
+        .expect("a member kept the pipe open");
+}
+
+/// `wait_empty` returns as soon as the tree settles, well before its limit.
+#[test]
+fn wait_empty_returns_once_settled() {
+    let (mut child, mut tree) = child_tree::spawn(&mut fixture("spawner")).unwrap();
+    let (_, _eof) = after_marker(child.stdout.take().unwrap(), "spawned");
+    tree.kill().unwrap();
+    let started = Instant::now();
+    assert_eq!(
+        tree.wait_empty(&mut child, Duration::MAX).unwrap(),
+        TreeState::Empty
+    );
+    assert!(started.elapsed() < LIMIT);
+}

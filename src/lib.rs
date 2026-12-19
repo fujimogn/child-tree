@@ -364,7 +364,19 @@ impl Tree {
         self.inner.cgroup_path()
     }
 
-    /// Kill every process the tree holds, at once.
+    /// Ask the tree to stop, without waiting. On Unix this sends `SIGTERM`
+    /// to the process group, and with a cgroup also to each member through a
+    /// pidfd, so a member still in the group may receive it twice. Windows has
+    /// no such signal and this does nothing: ask the child itself, for
+    /// example by closing its stdin or sending a protocol message.
+    ///
+    /// Nothing is sent once the tree has been seen settled (see
+    /// [`TreeState`]), since the group's ID may have been reused.
+    pub fn request_stop(&mut self) -> io::Result<()> {
+        self.inner.request_stop()
+    }
+
+    /// Kill every process the tree holds, at once, without waiting.
     pub fn kill(&mut self) -> io::Result<()> {
         self.inner.kill()
     }
@@ -395,48 +407,51 @@ impl Tree {
         self.inner.state()
     }
 
-    /// Ask the tree to stop, wait up to `grace`, then kill what is left.
-    /// A `grace` too long to add to the clock, such as `Duration::MAX`,
-    /// waits without a limit.
+    /// Wait up to `limit` for the tree to settle: for the leader to be
+    /// reaped and no member to be alive. Returns the last state seen, which
+    /// is [`TreeState::Running`] when the limit ran out; nothing is killed,
+    /// so the caller decides what to do next. A `limit` too long to add to
+    /// the clock, such as `Duration::MAX`, waits without a limit.
+    pub fn wait_empty(&mut self, child: &mut Child, limit: Duration) -> io::Result<TreeState> {
+        self.check_leader(Some(child.id()))?;
+        self.settle(child, Instant::now().checked_add(limit))
+    }
+
+    fn settle(&mut self, child: &mut Child, deadline: Option<Instant>) -> io::Result<TreeState> {
+        let mut poll = Poll::new();
+        loop {
+            let state = self.state_of(child)?;
+            match pause(&mut poll, deadline) {
+                Some(wait) if !state.is_settled() => thread::sleep(wait),
+                _ => return Ok(state),
+            }
+        }
+    }
+
+    /// Stop the tree in steps: [`Tree::request_stop`], [`Tree::wait_empty`]
+    /// up to `grace`, then, if the tree is still running, [`Tree::kill`] and
+    /// a wait up to [`Options::drain_limit`]. Fails with `TimedOut` if the
+    /// killed tree does not settle within the drain limit. A `grace` too long
+    /// to add to the clock, such as `Duration::MAX`, waits without a limit.
     ///
-    /// On Unix the polite request is `SIGTERM` to the group; with a cgroup it
-    /// also goes to each member through a pidfd, so a member still in the
-    /// group may receive `SIGTERM` twice. Windows has no
-    /// such signal: ask the child to exit first (for example by closing its
-    /// stdin or sending a protocol message), then call `stop`.
+    /// Call the steps directly to choose another order, for example to wait
+    /// for a protocol message without sending `SIGTERM`.
     pub fn stop(&mut self, child: &mut Child, grace: Duration) -> io::Result<Stopped> {
         self.check_leader(Some(child.id()))?;
-        let observed = self.inner.count();
-        self.inner.request_stop()?;
-        // A grace too long to add to the clock means no limit.
-        let deadline = Instant::now().checked_add(grace);
-        let mut poll = Poll::new();
         let mut stopped = Stopped {
             forced: false,
             status: None,
-            observed,
+            observed: self.inner.count(),
             killed: None,
         };
-        loop {
-            if self.state(child)?.is_settled() {
-                stopped.status = child.try_wait()?;
-                return Ok(stopped);
-            }
-            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-                break;
-            }
-            thread::sleep(poll.next());
-        }
-        stopped.forced = true;
-        stopped.killed = self.inner.count();
-        self.inner.kill()?;
-        let deadline = Instant::now().checked_add(self.drain_limit);
-        let mut poll = Poll::new();
-        while !self.state(child)?.is_settled() {
-            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+        self.request_stop()?;
+        if self.wait_empty(child, grace)? == TreeState::Running {
+            stopped.forced = true;
+            stopped.killed = self.inner.count();
+            self.kill()?;
+            if self.wait_empty(child, self.drain_limit)? == TreeState::Running {
                 return Err(drain_timeout());
             }
-            thread::sleep(poll.next());
         }
         stopped.status = child.try_wait()?;
         Ok(stopped)
@@ -446,50 +461,53 @@ impl Tree {
     #[cfg(feature = "tokio")]
     pub async fn stop_async(
         &mut self,
-        child: &mut tokio::process::Child,
+        child: &mut ::tokio::process::Child,
         grace: Duration,
     ) -> io::Result<Stopped> {
         self.check_leader(child.id())?;
-        let observed = self.inner.count();
-        self.inner.request_stop()?;
-        // A grace too long to add to the clock means no limit.
-        let deadline = Instant::now().checked_add(grace);
-        let mut poll = Poll::new();
         let mut stopped = Stopped {
             forced: false,
             status: None,
-            observed,
+            observed: self.inner.count(),
             killed: None,
         };
-        loop {
-            if self.state_tokio(child)?.is_settled() {
-                stopped.status = child.try_wait()?;
-                return Ok(stopped);
-            }
-            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-                break;
-            }
-            tokio::time::sleep(poll.next()).await;
-        }
-        stopped.forced = true;
-        stopped.killed = self.inner.count();
-        self.inner.kill()?;
-        let deadline = Instant::now().checked_add(self.drain_limit);
-        let mut poll = Poll::new();
-        while !self.state_tokio(child)?.is_settled() {
-            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+        self.request_stop()?;
+        if self.settle_tokio(child, Instant::now().checked_add(grace)).await? == TreeState::Running
+        {
+            stopped.forced = true;
+            stopped.killed = self.inner.count();
+            self.kill()?;
+            let deadline = Instant::now().checked_add(self.drain_limit);
+            if self.settle_tokio(child, deadline).await? == TreeState::Running {
                 return Err(drain_timeout());
             }
-            tokio::time::sleep(poll.next()).await;
         }
         stopped.status = child.try_wait()?;
         Ok(stopped)
     }
 
-    /// Kill what is left of the tree and wait for it to empty.
+    #[cfg(feature = "tokio")]
+    async fn settle_tokio(
+        &mut self,
+        child: &mut ::tokio::process::Child,
+        deadline: Option<Instant>,
+    ) -> io::Result<TreeState> {
+        let mut poll = Poll::new();
+        loop {
+            let state = self.state_of(child)?;
+            match pause(&mut poll, deadline) {
+                Some(wait) if !state.is_settled() => ::tokio::time::sleep(wait).await,
+                _ => return Ok(state),
+            }
+        }
+    }
+
+    /// Kill what is left of the tree and wait up to [`Options::drain_limit`]
+    /// for it to settle, then release what holds it. Fails with `TimedOut`
+    /// if the tree does not settle in time.
     pub fn close(mut self, child: &mut Child) -> io::Result<()> {
         self.check_leader(Some(child.id()))?;
-        self.inner.kill()?;
+        self.kill()?;
         let deadline = Instant::now().checked_add(self.drain_limit);
         // The leader usually goes last of the killed tree's first steps;
         // wake when it exits instead of at the next backoff step.
@@ -498,12 +516,8 @@ impl Tree {
         if child.try_wait()?.is_none() {
             self.inner.wait_leader(self.drain_limit);
         }
-        let mut poll = Poll::new();
-        while !self.state(child)?.is_settled() {
-            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-                return Err(drain_timeout());
-            }
-            thread::sleep(poll.next());
+        if self.settle(child, deadline)? == TreeState::Running {
+            return Err(drain_timeout());
         }
         self.inner.finish();
         Ok(())
@@ -511,16 +525,12 @@ impl Tree {
 
     /// [`Tree::close`] for a tokio child.
     #[cfg(feature = "tokio")]
-    pub async fn close_async(mut self, child: &mut tokio::process::Child) -> io::Result<()> {
+    pub async fn close_async(mut self, child: &mut ::tokio::process::Child) -> io::Result<()> {
         self.check_leader(child.id())?;
-        self.inner.kill()?;
+        self.kill()?;
         let deadline = Instant::now().checked_add(self.drain_limit);
-        let mut poll = Poll::new();
-        while !self.state_tokio(child)?.is_settled() {
-            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-                return Err(drain_timeout());
-            }
-            tokio::time::sleep(poll.next()).await;
+        if self.settle_tokio(child, deadline).await? == TreeState::Running {
+            return Err(drain_timeout());
         }
         self.inner.finish();
         Ok(())
@@ -534,6 +544,19 @@ impl Tree {
                 "the child does not lead this tree",
             )),
             _ => Ok(()),
+        }
+    }
+}
+
+/// The next wait of `poll`, cut to what is left before `deadline`; `None`
+/// once the deadline has passed. No deadline means no limit.
+fn pause(poll: &mut Poll, deadline: Option<Instant>) -> Option<Duration> {
+    let wait = poll.next();
+    match deadline {
+        None => Some(wait),
+        Some(deadline) => {
+            let left = deadline.checked_duration_since(Instant::now())?;
+            (!left.is_zero()).then(|| wait.min(left))
         }
     }
 }
