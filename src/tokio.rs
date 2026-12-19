@@ -28,7 +28,9 @@ use std::{
 
 use ::tokio::process::{Child, Command};
 
-use crate::{Containment, DetachError, Options, Poll, Stopped, TreeState, drain_timeout, pause};
+use crate::{
+    Containment, Deadline, DetachError, Options, Poll, Stopped, TreeState, drain_timeout, pause,
+};
 
 /// [`crate::spawn`] for a tokio command.
 pub fn spawn(command: &mut Command) -> io::Result<(Child, Tree)> {
@@ -92,7 +94,7 @@ impl Tree {
         self.inner.check_leader(child.id())?;
         // tokio's `Child::wait` drops the child's stdin before it waits; the
         // std `wait_timeout` leaves it open, so this polls `try_wait` instead.
-        let deadline = Instant::now().checked_add(limit);
+        let mut deadline = Deadline::after(limit);
         let mut poll = Poll::new();
         loop {
             if let Some(status) = child.try_wait()? {
@@ -101,7 +103,7 @@ impl Tree {
                 self.inner.inner.state()?;
                 return Ok(Some(status));
             }
-            let Some(wait) = pause(&mut poll, deadline) else {
+            let Some(wait) = pause(&mut poll, deadline.get()) else {
                 return Ok(None);
             };
             ::tokio::time::sleep(wait).await;
@@ -115,21 +117,17 @@ impl Tree {
         limit: Duration,
     ) -> io::Result<TreeState> {
         self.inner.check_leader(child.id())?;
-        self.settle(child, Instant::now().checked_add(limit)).await
+        self.settle(child, Deadline::after(limit)).await
     }
 
-    async fn settle(
-        &mut self,
-        child: &mut Child,
-        deadline: Option<Instant>,
-    ) -> io::Result<TreeState> {
+    async fn settle(&mut self, child: &mut Child, mut deadline: Deadline) -> io::Result<TreeState> {
         let mut poll = Poll::new();
         loop {
             let state = self.inner.state_of(child)?;
             if state.is_settled() {
                 return Ok(state);
             }
-            match pause(&mut poll, deadline) {
+            match pause(&mut poll, deadline.get()) {
                 Some(wait) => ::tokio::time::sleep(wait).await,
                 None => return Ok(state),
             }
@@ -163,7 +161,7 @@ impl Tree {
     pub async fn close(mut self, child: &mut Child) -> io::Result<()> {
         self.inner.check_leader(child.id())?;
         self.kill()?;
-        let deadline = Instant::now().checked_add(self.inner.drain_limit.get());
+        let deadline = Deadline::after(self.inner.drain_limit.get());
         if self.settle(child, deadline).await? == TreeState::Running {
             return Err(drain_timeout());
         }
