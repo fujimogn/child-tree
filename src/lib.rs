@@ -246,10 +246,50 @@ pub struct Stopped {
     pub killed: Option<u32>,
 }
 
+/// Why [`Tree::detach`] failed, with the tree, which still holds its
+/// processes. Dropping the error drops the tree, which kills them.
+#[derive(Debug)]
+pub struct DetachError {
+    tree: Tree,
+    error: io::Error,
+}
+
+impl DetachError {
+    /// The error from the OS.
+    pub fn error(&self) -> &io::Error {
+        &self.error
+    }
+
+    /// The tree, unchanged, to close or retry.
+    pub fn into_tree(self) -> Tree {
+        self.tree
+    }
+
+    /// The error from the OS; the tree is dropped, which kills it.
+    pub fn into_error(self) -> io::Error {
+        self.error
+    }
+}
+
+impl std::fmt::Display for DetachError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "cannot detach the tree: {}", self.error)
+    }
+}
+
+impl std::error::Error for DetachError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.error)
+    }
+}
+
 /// The child and every descendant the backend can hold.
 ///
 /// Dropping a tree kills what is left of it without waiting. Prefer
-/// [`Tree::close`], which waits for the tree to empty.
+/// [`Tree::close`], which waits for the tree to empty, or [`Tree::detach`]
+/// to leave it running.
+///
+/// `Tree` is `Send` and `Sync`.
 #[derive(Debug)]
 pub struct Tree {
     inner: sys::Tree,
@@ -559,6 +599,24 @@ impl Tree {
         }
         self.inner.finish();
         Ok(())
+    }
+
+    /// Stop holding the tree and leave what is left of it running, as
+    /// dropping a std `Child` does. Afterwards the tree no longer stops its
+    /// processes, not even when this process exits or crashes.
+    ///
+    /// On Windows the job's kill-on-close limit is cleared and the job is
+    /// closed; the processes stay in the job. With a Linux cgroup, the
+    /// members are moved back to this process's cgroup and the tree's cgroup
+    /// is removed, so that [`linux::sweep_stale_cgroups`] never finds them.
+    /// If that fails, the tree is handed back unchanged in the error. With a
+    /// process group nothing is sent. The caller still owns `Child`: wait for
+    /// it, or drop it, as usual.
+    pub fn detach(mut self) -> Result<(), DetachError> {
+        match self.inner.detach() {
+            Ok(()) => Ok(()),
+            Err(error) => Err(DetachError { tree: self, error }),
+        }
     }
 
     /// [`Tree::close`] for a tokio child.

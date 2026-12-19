@@ -423,6 +423,60 @@ impl Cgroup {
     pub(crate) fn into_path(self) -> PathBuf {
         self.path
     }
+
+    /// Move every member back to this process's cgroup, where the tree's
+    /// cgroup was created, and remove the tree's cgroup, so that no later
+    /// sweep finds it and kills what was handed back. On failure the members
+    /// moved so far are put back, the cgroup stays, and the error is
+    /// returned.
+    pub(crate) fn release(&self) -> io::Result<()> {
+        let own = own().map_err(|reason| {
+            io::Error::other(format!("cannot read this process's cgroup: {reason:?}"))
+        })?;
+        let target = own.path.join("cgroup.procs");
+        let mut moved = Vec::new();
+        let result = self.move_all(&target, &mut moved);
+        if result.is_err() {
+            let procs = self.path.join("cgroup.procs");
+            for pid in moved {
+                let _ = fs::write(&procs, pid.to_string());
+            }
+        }
+        result
+    }
+
+    fn move_all(&self, target: &Path, moved: &mut Vec<i32>) -> io::Result<()> {
+        // A member that forks while it is moved may leave its child behind;
+        // each round moves what the previous one left.
+        for _ in 0..ADOPT_ROUNDS {
+            for pid in self.members() {
+                let Some(raw) = Pid::from_raw(pid) else {
+                    continue;
+                };
+                // Pin the PID, then check it is still a member, so a reused
+                // PID never moves another process.
+                let Ok(_pin) = pidfd_open(raw, PidfdFlags::empty()) else {
+                    continue;
+                };
+                if !self.holds(raw) {
+                    continue;
+                }
+                match fs::write(target, pid.to_string()) {
+                    Ok(()) => moved.push(pid),
+                    // It exited meanwhile.
+                    Err(error) if error.raw_os_error() == Some(Errno::SRCH.raw_os_error()) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            if !populated(&self.path)? && remove(&self.path)? {
+                return Ok(());
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::ResourceBusy,
+            "the tree's cgroup did not empty while its members were moved out",
+        ))
+    }
 }
 
 /// Rounds of moving descendants after the leader. Each round only finds

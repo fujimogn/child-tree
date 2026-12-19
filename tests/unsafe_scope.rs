@@ -135,6 +135,7 @@ fn child_tree_windows_keeps_unsafe_to_its_system_calls() {
         site("block", "contains_raw"),
         site("block", "counts"),
         site("block", "new_kill_on_close"),
+        site("block", "set_kill_on_close"),
         site("block", "terminate"),
         // `NtGetNextThread`, which windows-sys does not declare.
         site("extern", "-"),

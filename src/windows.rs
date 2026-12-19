@@ -84,6 +84,12 @@ impl Tree {
         }
     }
 
+    /// Clear kill-on-close, so that closing the job when the tree drops
+    /// leaves its processes running. They stay in the job.
+    pub(crate) fn detach(&mut self) -> io::Result<()> {
+        self.job.set_kill_on_close(false)
+    }
+
     pub(crate) fn kill(&mut self) -> io::Result<()> {
         self.job.terminate(KILLED_EXIT_CODE)
     }

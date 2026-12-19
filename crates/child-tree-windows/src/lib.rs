@@ -139,29 +139,46 @@ impl Job {
     /// Create a job with only `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` set.
     #[allow(unsafe_code)]
     pub fn new_kill_on_close() -> io::Result<Self> {
-        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        let size = u32::try_from(mem::size_of_val(&limits)).map_err(io::Error::other)?;
         // SAFETY: null attributes give a non-inheritable handle and null name an
         // unnamed job. A non-null result is a new handle that we own exactly
-        // once. `limits` is a live, correctly sized value of the class's type.
-        unsafe {
+        // once.
+        let job = unsafe {
             let raw = CreateJobObjectW(ptr::null(), ptr::null());
             if raw.is_null() {
                 return Err(io::Error::last_os_error());
             }
-            let handle = OwnedHandle::from_raw_handle(raw);
-            if SetInformationJobObject(
-                handle.as_raw_handle(),
+            Self {
+                handle: OwnedHandle::from_raw_handle(raw),
+            }
+        };
+        job.set_kill_on_close(true)?;
+        Ok(job)
+    }
+
+    /// Set or clear `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, the only limit a
+    /// job from [`Job::new_kill_on_close`] has. Once cleared, dropping the
+    /// job closes its handle and leaves its processes running, in the job.
+    #[allow(unsafe_code)]
+    pub fn set_kill_on_close(&self, kill: bool) -> io::Result<()> {
+        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        if kill {
+            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        }
+        let size = u32::try_from(mem::size_of_val(&limits)).map_err(io::Error::other)?;
+        // SAFETY: the job handle is owned by `self` and live for the call;
+        // `limits` is a live, correctly sized value of the class's type.
+        let ok = unsafe {
+            SetInformationJobObject(
+                self.handle.as_raw_handle(),
                 JobObjectExtendedLimitInformation,
                 (&raw const limits).cast(),
                 size,
-            ) == 0
-            {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(Self { handle })
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
         }
+        Ok(())
     }
 
     /// Assign a child spawned with [`SPAWN_FLAGS`] to this job and resume its

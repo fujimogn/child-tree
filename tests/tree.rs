@@ -64,6 +64,22 @@ fn fixture_role() {
             }
             sleep_forever()
         }
+        // Hold a tree of a sleeper, then detach or drop it and exit. The
+        // sleeper's stdout is not inherited, so the test's pipe closes.
+        "detacher" | "dropper" => {
+            let mut sleeper = fixture("sleeper");
+            sleeper.stdout(Stdio::null());
+            let (child, tree) = child_tree::spawn(&mut sleeper).unwrap();
+            let pid = child.id();
+            if role == "detacher" {
+                tree.detach().unwrap();
+                println!("detached {pid}");
+            } else {
+                drop(tree);
+                println!("dropped {pid}");
+            }
+            std::process::exit(0)
+        }
         other => panic!("unknown role {other}"),
     }
 }
@@ -461,4 +477,72 @@ fn wait_timeout_returns_none_at_the_limit() {
     assert!(started.elapsed() < LIMIT);
     assert_eq!(tree.state(&mut child).unwrap(), TreeState::Running);
     tree.close(&mut child).unwrap();
+}
+
+/// After `detach`, what is left keeps running even when the process that
+/// held the tree exits: the fixture holds a tree, detaches it, and exits.
+#[test]
+fn detach_leaves_the_rest_running_after_the_owner_exits() {
+    let (mut owner, mut owner_tree) = child_tree::spawn(&mut fixture("detacher")).unwrap();
+    let (line, _eof) = after_marker(owner.stdout.take().unwrap(), "detached");
+    let grandchild: u32 = line.trim_start_matches("detached ").parse().unwrap();
+    assert!(owner.wait().unwrap().success());
+    // The grandchild left the owner's tree with its own: stop it by PID.
+    let alive = process_alive(grandchild);
+    kill_pid(grandchild);
+    owner_tree.kill().unwrap();
+    assert!(alive, "the detached tree was stopped when its owner exited");
+}
+
+/// Dropping a tree, unlike detaching it, kills what is left.
+#[test]
+fn dropping_without_detach_kills_the_rest() {
+    let (mut owner, mut owner_tree) = child_tree::spawn(&mut fixture("dropper")).unwrap();
+    let (line, _eof) = after_marker(owner.stdout.take().unwrap(), "dropped");
+    let grandchild: u32 = line.trim_start_matches("dropped ").parse().unwrap();
+    assert!(owner.wait().unwrap().success());
+    let until = Instant::now() + LIMIT;
+    while process_alive(grandchild) {
+        assert!(Instant::now() < until, "the dropped tree kept running");
+        thread::sleep(Duration::from_millis(10));
+    }
+    owner_tree.kill().unwrap();
+}
+
+/// `Tree` can move to and be shared with another thread.
+#[test]
+fn tree_is_send_and_sync() {
+    fn check<T: Send + Sync>() {}
+    check::<Tree>();
+    check::<child_tree::DetachError>();
+}
+
+#[cfg(unix)]
+fn process_alive(pid: u32) -> bool {
+    let pid = rustix::process::Pid::from_raw(i32::try_from(pid).unwrap()).unwrap();
+    // A zombie still answers; the grandchild's parent has exited, so init
+    // reaps it at once.
+    rustix::process::test_kill_process(pid).is_ok()
+}
+
+#[cfg(unix)]
+fn kill_pid(pid: u32) {
+    let pid = rustix::process::Pid::from_raw(i32::try_from(pid).unwrap()).unwrap();
+    let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
+}
+
+#[cfg(windows)]
+fn process_alive(pid: u32) -> bool {
+    let output = Command::new("tasklist")
+        .args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&output.stdout).contains(&format!("\"{pid}\""))
+}
+
+#[cfg(windows)]
+fn kill_pid(pid: u32) {
+    let _ = Command::new("taskkill")
+        .args(["/F", "/PID", &pid.to_string()])
+        .output();
 }

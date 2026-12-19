@@ -37,6 +37,8 @@ pub(crate) struct Tree {
     /// that: a scan reads every process, so it is spaced out while live
     /// members remain.
     scan: Scan,
+    /// The tree was handed back to the system; dropping it does nothing.
+    detached: bool,
     #[cfg(target_os = "linux")]
     cgroup: Option<Cgroup>,
     #[cfg(target_os = "linux")]
@@ -143,6 +145,7 @@ impl Hold {
                 group,
                 settled: None,
                 scan: Scan::new(),
+                detached: false,
                 cgroup,
                 fallback,
                 ledger: Ledger::default(),
@@ -154,6 +157,7 @@ impl Hold {
             group,
             settled: None,
             scan: Scan::new(),
+            detached: false,
         })
     }
 }
@@ -337,6 +341,23 @@ impl Tree {
     #[cfg(not(target_os = "linux"))]
     pub(crate) fn finish(&mut self) {}
 
+    /// Stop holding the tree and leave what is left running. With a cgroup,
+    /// its members go back to this process's cgroup and the cgroup is
+    /// removed; if that fails, nothing changes and the error is returned.
+    pub(crate) fn detach(&mut self) -> io::Result<()> {
+        #[cfg(target_os = "linux")]
+        {
+            if let Some(cgroup) = &self.cgroup {
+                cgroup.release()?;
+            }
+            self.cgroup = None;
+            // Members already orphaned to this process stay its children.
+            self.ledger = Ledger::default();
+        }
+        self.detached = true;
+        Ok(())
+    }
+
     /// Record current members while the subreaper is on, so that those
     /// orphaned to this process can be reaped.
     fn refresh_ledger(&mut self) {
@@ -479,6 +500,9 @@ fn macos_members(group: i32) -> Option<Vec<i32>> {
 impl Drop for Tree {
     /// Kill and hand what is left to the pending list; never rescan here.
     fn drop(&mut self) {
+        if self.detached {
+            return;
+        }
         #[cfg(target_os = "linux")]
         {
             if let Some(cgroup) = &self.cgroup {
