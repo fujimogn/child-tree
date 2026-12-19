@@ -357,8 +357,7 @@ fn wait_raw(process: RawHandle, limit: Duration) -> io::Result<bool> {
         .as_nanos()
         .div_ceil(1_000_000)
         .try_into()
-        .unwrap_or(INFINITE)
-        .min(INFINITE);
+        .unwrap_or(INFINITE);
     // SAFETY: `process` is borrowed from a live handle for the whole call and
     // is only waited on.
     match unsafe { WaitForSingleObject(process, millis) } {
