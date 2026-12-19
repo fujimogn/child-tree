@@ -41,6 +41,11 @@ The first release on crates.io. It breaks the 0.1 API; the
 - child-tree-windows and child-tree-macos take any compatible release of
   windows-sys 0.61 and libc 0.2 instead of one pinned release (#8).
 
+- On Linux, small procfs and cgroupfs files are read with fewer system
+  calls, and a cgroup's children are listed only when it has some: about a
+  third fewer user-mode instructions for `close` and `stop` with a cgroup
+  (#11).
+
 ### Removed
 
 - child-tree-windows: `file_identity` and `FileIdentity`, which have nothing
