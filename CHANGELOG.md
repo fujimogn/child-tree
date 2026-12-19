@@ -8,6 +8,8 @@ three crates are released together with the same version.
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-19
+
 The first release on crates.io. It breaks the 0.1 API; the
 [0.2.0 release notes](docs/release/v0-2-0.md) show how to move code over.
 
@@ -74,6 +76,7 @@ The first release on crates.io. It breaks the 0.1 API; the
 
 First public version, published on GitHub as proctree.
 
-[Unreleased]: https://github.com/fujimogn/child-tree/compare/v0.1.1...HEAD
+[Unreleased]: https://github.com/fujimogn/child-tree/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/fujimogn/child-tree/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/fujimogn/child-tree/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/fujimogn/child-tree/releases/tag/v0.1.0
