@@ -19,7 +19,10 @@ The first release on crates.io. It breaks the 0.1 API; the
   leaves the rest of the tree untouched (#2).
 - `Tree::detach`, which stops holding the tree and leaves the rest running,
   as dropping a std `Child` does, and `DetachError`, which hands the tree back
-  when a Linux cgroup cannot be released (#3).
+  when a Linux cgroup cannot be released, shaped like `io::IntoInnerError`
+  (`into_inner`, `into_parts`, and a conversion into `io::Error`) (#3).
+- `Hash` for `TreeState`, `Backend`, `Escapes`, `FallbackReason` and
+  `Containment`.
 - `Options::drain_limit`, the wait for a killed tree in `stop` and `close`,
   which was fixed at 5 seconds and stays 5 seconds by default (#4).
 - `TreeState`, with `Running`, `Unreaped` and `Empty` (#5).
@@ -40,7 +43,6 @@ The first release on crates.io. It breaks the 0.1 API; the
 - `Options` is no longer `#[non_exhaustive]`; its fields stay private.
 - child-tree-windows and child-tree-macos take any compatible release of
   windows-sys 0.61 and libc 0.2 instead of one pinned release (#8).
-
 - On Linux, small procfs and cgroupfs files are read with fewer system
   calls, and a cgroup's children are listed only when it has some: about a
   third fewer user-mode instructions for `close` and `stop` with a cgroup

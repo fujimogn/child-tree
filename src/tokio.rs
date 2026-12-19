@@ -14,19 +14,18 @@
 //! # }
 //! ```
 //!
-//! A wait that is cancelled, by dropping its future, leaves the tree held
-//! and usable: nothing is killed, and the tree can be waited on again.
+//! A wait on `&mut self` that is cancelled, by dropping its future, leaves
+//! the tree held and usable: nothing is killed, and the tree can be waited
+//! on again. [`Tree::close`] takes the tree, so cancelling it drops the tree,
+//! which kills what is left without waiting.
 
-use std::{
-    io,
-    path::Path,
-    process::ExitStatus,
-    time::{Duration, Instant},
-};
+use std::{io, path::Path, process::ExitStatus, time::Duration};
 
 use ::tokio::process::{Child, Command};
 
-use crate::{Containment, DetachError, Options, Poll, Stopped, TreeState, drain_timeout, pause};
+use crate::{
+    Containment, Deadline, DetachError, Options, Poll, Stopped, TreeState, drain_timeout, pause,
+};
 
 /// [`crate::spawn`] for a tokio command.
 pub fn spawn(command: &mut Command) -> io::Result<(Child, Tree)> {
@@ -41,7 +40,7 @@ pub fn spawn_with(command: &mut Command, options: &Options) -> io::Result<(Child
         Tree {
             inner: crate::Tree {
                 inner,
-                drain_limit: options.drain_limit,
+                drain_limit: crate::Limit::new(options.drain_limit),
             },
         },
     ))
@@ -88,10 +87,21 @@ impl Tree {
         limit: Duration,
     ) -> io::Result<Option<ExitStatus>> {
         self.inner.check_leader(child.id())?;
-        // A limit too long for the clock waits without one, as in tokio.
-        match ::tokio::time::timeout(limit, child.wait()).await {
-            Ok(status) => status.map(Some),
-            Err(_) => Ok(None),
+        // tokio's `Child::wait` drops the child's stdin before it waits; the
+        // std `wait_timeout` leaves it open, so this polls `try_wait` instead.
+        let mut deadline = Deadline::after(limit);
+        let mut poll = Poll::new();
+        loop {
+            if let Some(status) = child.try_wait()? {
+                // As in the std `wait_timeout`: settle an emptied group while
+                // the leader's exit is fresh.
+                self.inner.inner.state()?;
+                return Ok(Some(status));
+            }
+            let Some(wait) = pause(&mut poll, deadline.get()) else {
+                return Ok(None);
+            };
+            ::tokio::time::sleep(wait).await;
         }
     }
 
@@ -102,21 +112,17 @@ impl Tree {
         limit: Duration,
     ) -> io::Result<TreeState> {
         self.inner.check_leader(child.id())?;
-        self.settle(child, Instant::now().checked_add(limit)).await
+        self.settle(child, Deadline::after(limit)).await
     }
 
-    async fn settle(
-        &mut self,
-        child: &mut Child,
-        deadline: Option<Instant>,
-    ) -> io::Result<TreeState> {
+    async fn settle(&mut self, child: &mut Child, mut deadline: Deadline) -> io::Result<TreeState> {
         let mut poll = Poll::new();
         loop {
             let state = self.inner.state_of(child)?;
             if state.is_settled() {
                 return Ok(state);
             }
-            match pause(&mut poll, deadline) {
+            match pause(&mut poll, deadline.get()) {
                 Some(wait) => ::tokio::time::sleep(wait).await,
                 None => return Ok(state),
             }
@@ -137,7 +143,7 @@ impl Tree {
             stopped.forced = true;
             stopped.killed = self.inner.inner.count();
             self.kill()?;
-            let drain_limit = self.inner.drain_limit;
+            let drain_limit = self.inner.drain_limit.get();
             if self.wait_empty(child, drain_limit).await? == TreeState::Running {
                 return Err(drain_timeout());
             }
@@ -150,7 +156,7 @@ impl Tree {
     pub async fn close(mut self, child: &mut Child) -> io::Result<()> {
         self.inner.check_leader(child.id())?;
         self.kill()?;
-        let deadline = Instant::now().checked_add(self.inner.drain_limit);
+        let deadline = Deadline::after(self.inner.drain_limit.get());
         if self.settle(child, deadline).await? == TreeState::Running {
             return Err(drain_timeout());
         }

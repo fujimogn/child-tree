@@ -33,9 +33,8 @@ pub(crate) struct Tree {
     /// signal is sent again, since the ID may be reused once the zombies are
     /// reaped.
     settled: Option<TreeState>,
-    /// When the members may next be scanned for zombies, and the gap after
-    /// that: a scan reads every process, so it is spaced out while live
-    /// members remain.
+    /// How often the members are scanned for zombies: a scan reads every
+    /// process, so it is spaced out while live members remain.
     scan: Scan,
     /// The tree was handed back to the system; dropping it does nothing.
     detached: bool,
@@ -228,6 +227,12 @@ impl Tree {
         self.signal(Signal::TERM)
     }
 
+    /// What the group was settled as, for tests.
+    #[cfg(test)]
+    pub(crate) fn settled(&self) -> Option<TreeState> {
+        self.settled
+    }
+
     /// The state of the tree once its leader has been reaped.
     pub(crate) fn state(&mut self) -> io::Result<TreeState> {
         self.refresh_ledger();
@@ -272,7 +277,14 @@ impl Tree {
         if !self.scan.due() {
             return Ok(TreeState::Running);
         }
-        match group_zombies(self.group.as_raw_nonzero().get()) {
+        let group = self.group.as_raw_nonzero().get();
+        // A scan reads each member at a different moment, so it is not a
+        // snapshot: a member that forks while the scan passes may be missed.
+        // Settling is final, so a second scan must agree.
+        match group_zombies(group)
+            .filter(|&zombies| zombies)
+            .and(group_zombies(group))
+        {
             Some(true) => {
                 self.settled = Some(TreeState::Unreaped);
                 Ok(TreeState::Unreaped)
@@ -413,33 +425,22 @@ impl Tree {
     }
 }
 
-/// Spaces out the scans for zombies: the first is due at once, then the gap
-/// doubles from 1 ms up to 100 ms while live members remain.
+/// Spaces out the scans for zombies, which read every process on Linux:
+/// counting the calls that would scan, it scans on the 1st, 2nd, 4th and
+/// 8th, then on every 16th. A count, not a clock, keeps the tree small and
+/// reads no time; with the waits' backoff the 16th call comes after about
+/// 160 ms at most.
 #[derive(Debug)]
-struct Scan {
-    next: Option<std::time::Instant>,
-    gap: std::time::Duration,
-}
+struct Scan(u32);
 
 impl Scan {
-    const FIRST: std::time::Duration = std::time::Duration::from_millis(1);
-    const MAX: std::time::Duration = std::time::Duration::from_millis(100);
-
     fn new() -> Self {
-        Self {
-            next: None,
-            gap: Self::FIRST,
-        }
+        Self(0)
     }
 
     fn due(&mut self) -> bool {
-        let now = std::time::Instant::now();
-        if self.next.is_some_and(|next| now < next) {
-            return false;
-        }
-        self.next = Some(now + self.gap);
-        self.gap = (self.gap * 2).min(Self::MAX);
-        true
+        self.0 = self.0.saturating_add(1);
+        self.0.is_power_of_two() && self.0 <= 8 || self.0.is_multiple_of(16)
     }
 }
 

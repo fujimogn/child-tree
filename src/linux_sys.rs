@@ -444,9 +444,10 @@ impl Cgroup {
 
     /// Move every member back to this process's cgroup, where the tree's
     /// cgroup was created, and remove the tree's cgroup, so that no later
-    /// sweep finds it and kills what was handed back. On failure the members
-    /// moved so far are put back, the cgroup stays, and the error is
-    /// returned.
+    /// sweep finds it and kills what was handed back. On failure the cgroup
+    /// stays, the error is returned, and the members moved so far are put
+    /// back as far as the kernel allows: a member that exited, or that
+    /// cannot be written back, stays where it is.
     pub(crate) fn release(&self) -> io::Result<()> {
         let own = own().map_err(|reason| {
             io::Error::other(format!("cannot read this process's cgroup: {reason:?}"))
@@ -456,14 +457,22 @@ impl Cgroup {
         let result = self.move_all(&target, &mut moved);
         if result.is_err() {
             let procs = self.path.join("cgroup.procs");
-            for pid in moved {
-                let _ = fs::write(&procs, pid.to_string());
+            for (pid, pidfd) in moved {
+                // The pidfd still names the moved process; while it has not
+                // exited, `pid` is that process and not a reused number.
+                if alive(&pidfd) {
+                    let _ = fs::write(&procs, pid.to_string());
+                }
             }
         }
         result
     }
 
-    fn move_all(&self, target: &Path, moved: &mut Vec<i32>) -> io::Result<()> {
+    fn move_all(
+        &self,
+        target: &Path,
+        moved: &mut Vec<(i32, rustix::fd::OwnedFd)>,
+    ) -> io::Result<()> {
         // A member that forks while it is moved may leave its child behind;
         // each round moves what the previous one left.
         for _ in 0..ADOPT_ROUNDS {
@@ -473,14 +482,14 @@ impl Cgroup {
                 };
                 // Pin the PID, then check it is still a member, so a reused
                 // PID never moves another process.
-                let Ok(_pin) = pidfd_open(raw, PidfdFlags::empty()) else {
+                let Ok(pin) = pidfd_open(raw, PidfdFlags::empty()) else {
                     continue;
                 };
                 if !self.holds(raw) {
                     continue;
                 }
                 match fs::write(target, pid.to_string()) {
-                    Ok(()) => moved.push(pid),
+                    Ok(()) => moved.push((pid, pin)),
                     // It exited meanwhile.
                     Err(error) if error.raw_os_error() == Some(Errno::SRCH.raw_os_error()) => {}
                     Err(error) => return Err(error),
@@ -495,6 +504,18 @@ impl Cgroup {
             "the tree's cgroup did not empty while its members were moved out",
         ))
     }
+}
+
+/// Whether the process behind `pidfd` has not exited: a pidfd becomes
+/// readable when its process exits.
+fn alive(pidfd: &rustix::fd::OwnedFd) -> bool {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    let zero = Timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    let mut fds = [PollFd::new(pidfd, PollFlags::IN)];
+    poll(&mut fds, Some(&zero)).is_ok_and(|ready| ready == 0)
 }
 
 /// Rounds of moving descendants after the leader. Each round only finds

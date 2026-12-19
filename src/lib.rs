@@ -52,6 +52,27 @@ mod sys;
 /// The default of [`Options::drain_limit`].
 const DRAIN_LIMIT: Duration = Duration::from_secs(5);
 
+/// A limit kept in a tree as nanoseconds, in 8 bytes instead of a
+/// `Duration`'s 16: a tree and a `Child` together then stay within 128
+/// bytes, which the compiler moves without a call to `memcpy`. A limit
+/// beyond `u64::MAX` nanoseconds, about 584 years, means no limit.
+#[derive(Clone, Copy, Debug)]
+struct Limit(u64);
+
+impl Limit {
+    fn new(limit: Duration) -> Self {
+        Self(u64::try_from(limit.as_nanos()).unwrap_or(u64::MAX))
+    }
+
+    fn get(self) -> Duration {
+        if self.0 == u64::MAX {
+            Duration::MAX
+        } else {
+            Duration::from_nanos(self.0)
+        }
+    }
+}
+
 /// Waits between emptiness checks: short at first, since a killed tree
 /// usually empties within a millisecond, then doubling up to 10 ms.
 struct Poll(Duration);
@@ -72,7 +93,7 @@ impl Poll {
 }
 
 /// The mechanism that holds a tree.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 #[non_exhaustive]
 pub enum Backend {
     /// A Windows Job Object that kills its processes when closed.
@@ -84,7 +105,7 @@ pub enum Backend {
 }
 
 /// Which descendants that try to leave the tree are still stopped.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 #[non_exhaustive]
 pub enum Escapes {
     /// A descendant that leaves the process group is not stopped.
@@ -102,7 +123,7 @@ pub enum Escapes {
 }
 
 /// What a tree guarantees, as decided when it was spawned.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 #[non_exhaustive]
 pub struct Containment {
     /// The mechanism in use.
@@ -116,7 +137,7 @@ pub struct Containment {
 }
 
 /// Why a Linux tree uses the process group instead of a cgroup.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 #[non_exhaustive]
 pub enum FallbackReason {
     /// [`linux::CgroupPolicy::Off`] was chosen.
@@ -182,7 +203,7 @@ pub mod linux {
 }
 
 /// What is left of a tree, as [`Tree::state`] reports it.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 #[non_exhaustive]
 pub enum TreeState {
     /// The leader or another member is alive, or the leader has exited but
@@ -192,9 +213,11 @@ pub enum TreeState {
     /// exited and waits to be reaped by its parent, which is not this
     /// process. Nothing is left to stop; once this is reported the tree
     /// sends no more signals and keeps reporting `Unreaped`, since the
-    /// group's ID may be reused after the zombies are reaped. Only the
-    /// process-group backend reports it: a Job Object and a cgroup do not
-    /// count exited processes.
+    /// group's ID may be reused after the zombies are reaped. Never on
+    /// Windows, where a Job Object does not count exited processes. On Unix
+    /// it comes from the process group: with a cgroup, which does not count
+    /// zombies either, a member of the group left outside the cgroup can
+    /// still be one.
     Unreaped,
     /// The leader has been reaped and nothing of the tree is left.
     Empty,
@@ -253,7 +276,9 @@ pub struct Stopped {
 }
 
 /// Why [`Tree::detach`] (or `tokio::Tree::detach`) failed, with the tree,
-/// which still holds its processes. Dropping the error drops the tree, which kills them.
+/// which still holds its processes, as [`std::io::IntoInnerError`] hands
+/// back its writer. Dropping the error drops the tree, which kills them;
+/// converting it into an [`io::Error`] does too.
 #[derive(Debug)]
 pub struct DetachError<T = Tree> {
     tree: Box<T>,
@@ -266,14 +291,26 @@ impl<T> DetachError<T> {
         &self.error
     }
 
-    /// The tree, unchanged, to close or retry.
-    pub fn into_tree(self) -> T {
+    /// The tree, to close or to detach again.
+    pub fn into_inner(self) -> T {
         *self.tree
     }
 
     /// The error from the OS; the tree is dropped, which kills it.
     pub fn into_error(self) -> io::Error {
         self.error
+    }
+
+    /// The error from the OS and the tree.
+    pub fn into_parts(self) -> (io::Error, T) {
+        (self.error, *self.tree)
+    }
+}
+
+impl<T> From<DetachError<T>> for io::Error {
+    /// The error from the OS; the tree is dropped, which kills it.
+    fn from(error: DetachError<T>) -> Self {
+        error.error
     }
 }
 
@@ -299,7 +336,7 @@ impl<T: std::fmt::Debug> std::error::Error for DetachError<T> {
 #[derive(Debug)]
 pub struct Tree {
     inner: sys::Tree,
-    drain_limit: Duration,
+    drain_limit: Limit,
 }
 
 /// How to spawn a tree. Each setting applies only on the OS it names and is
@@ -370,7 +407,7 @@ pub fn spawn_with(command: &mut Command, options: &Options) -> io::Result<(Child
         child,
         Tree {
             inner,
-            drain_limit: options.drain_limit,
+            drain_limit: Limit::new(options.drain_limit),
         },
     ))
 }
@@ -435,19 +472,24 @@ impl Tree {
         limit: Duration,
     ) -> io::Result<Option<ExitStatus>> {
         self.check_leader(Some(child.id()))?;
-        let deadline = Instant::now().checked_add(limit);
+        let mut deadline = Deadline::after(limit);
         let mut poll = Poll::new();
         loop {
             if let Some(status) = child.try_wait()? {
+                // The leader is reaped now, and its PID, the group's ID, may
+                // be reused once the group empties. Look at the group while
+                // the leader's exit is fresh, so that a group already empty
+                // is settled and never signalled again.
+                self.inner.state()?;
                 return Ok(Some(status));
             }
-            let Some(wait) = pause(&mut poll, deadline) else {
+            let Some(wait) = pause(&mut poll, deadline.get()) else {
                 return Ok(None);
             };
             // Where the leader can be watched, wake when it exits; the
             // backoff is the fallback. The leader is not reaped yet, so its
             // PID cannot be another process's.
-            let left = deadline.map_or(Duration::MAX, |deadline| {
+            let left = deadline.get().map_or(Duration::MAX, |deadline| {
                 deadline.saturating_duration_since(Instant::now())
             });
             if !self.inner.wait_leader(left) {
@@ -463,17 +505,17 @@ impl Tree {
     /// the clock, such as `Duration::MAX`, waits without a limit.
     pub fn wait_empty(&mut self, child: &mut Child, limit: Duration) -> io::Result<TreeState> {
         self.check_leader(Some(child.id()))?;
-        self.settle(child, Instant::now().checked_add(limit))
+        self.settle(child, Deadline::after(limit))
     }
 
-    fn settle(&mut self, child: &mut Child, deadline: Option<Instant>) -> io::Result<TreeState> {
+    fn settle(&mut self, child: &mut Child, mut deadline: Deadline) -> io::Result<TreeState> {
         let mut poll = Poll::new();
         loop {
             let state = self.state_of(child)?;
             if state.is_settled() {
                 return Ok(state);
             }
-            match pause(&mut poll, deadline) {
+            match pause(&mut poll, deadline.get()) {
                 Some(wait) => thread::sleep(wait),
                 None => return Ok(state),
             }
@@ -501,7 +543,7 @@ impl Tree {
             stopped.forced = true;
             stopped.killed = self.inner.count();
             self.kill()?;
-            if self.wait_empty(child, self.drain_limit)? == TreeState::Running {
+            if self.wait_empty(child, self.drain_limit.get())? == TreeState::Running {
                 return Err(drain_timeout());
             }
         }
@@ -515,13 +557,15 @@ impl Tree {
     pub fn close(mut self, child: &mut Child) -> io::Result<()> {
         self.check_leader(Some(child.id()))?;
         self.kill()?;
-        let deadline = Instant::now().checked_add(self.drain_limit);
+        let mut deadline = Deadline::after(self.drain_limit.get());
         // The leader usually goes last of the killed tree's first steps;
         // wake when it exits instead of at the next backoff step.
         // Only an unreaped leader is watched, so its PID cannot be another
         // process's by now.
         if child.try_wait()?.is_none() {
-            self.inner.wait_leader(self.drain_limit);
+            // Start the clock before waiting, so the wait counts toward it.
+            deadline.get();
+            self.inner.wait_leader(self.drain_limit.get());
         }
         if self.settle(child, deadline)? == TreeState::Running {
             return Err(drain_timeout());
@@ -538,9 +582,11 @@ impl Tree {
     /// closed; the processes stay in the job. With a Linux cgroup, the
     /// members are moved back to this process's cgroup and the tree's cgroup
     /// is removed, so that [`linux::sweep_stale_cgroups`] never finds them.
-    /// If that fails, the tree is handed back unchanged in the error. With a
-    /// process group nothing is sent. The caller still owns `Child`: wait for
-    /// it, or drop it, as usual.
+    /// If that fails, the error hands the tree back, still holding its
+    /// processes; the members already moved are put back as far as the
+    /// kernel allows, and one that cannot be is left in this process's
+    /// cgroup. With a process group nothing is sent. The caller still owns
+    /// `Child`: wait for it, or drop it, as usual.
     pub fn detach(mut self) -> Result<(), DetachError> {
         match self.inner.detach() {
             Ok(()) => Ok(()),
@@ -560,6 +606,26 @@ impl Tree {
             )),
             _ => Ok(()),
         }
+    }
+}
+
+/// A deadline `limit` from the first time it is asked for, so that a wait
+/// that ends at once never reads the clock. A limit too long to add to the
+/// clock is no deadline.
+struct Deadline {
+    limit: Duration,
+    at: Option<Option<Instant>>,
+}
+
+impl Deadline {
+    fn after(limit: Duration) -> Self {
+        Self { limit, at: None }
+    }
+
+    fn get(&mut self) -> Option<Instant> {
+        *self
+            .at
+            .get_or_insert_with(|| Instant::now().checked_add(self.limit))
     }
 }
 
@@ -587,6 +653,21 @@ fn drain_timeout() -> io::Error {
 mod tests {
     use super::*;
 
+    /// Once `wait_timeout` has reaped a leader that was alone, the group is
+    /// settled, so a later `kill` cannot reach a reused group ID.
+    #[cfg(unix)]
+    #[test]
+    fn wait_timeout_settles_an_emptied_group() {
+        let options = Options::new().cgroup(linux::CgroupPolicy::Off);
+        let (mut child, mut tree) =
+            spawn_with(Command::new("/bin/sh").args(["-c", "exit 0"]), &options).unwrap();
+        let status = tree
+            .wait_timeout(&mut child, Duration::from_secs(20))
+            .unwrap();
+        assert!(status.is_some());
+        assert_eq!(tree.inner.settled(), Some(TreeState::Empty));
+    }
+
     /// The drain limit defaults to 5 seconds and reaches the tree that
     /// `spawn_with` returns, where `stop` and `close` read it.
     #[test]
@@ -597,7 +678,7 @@ mod tests {
         command.arg("--list").stdout(std::process::Stdio::null());
         let (mut child, tree) =
             spawn_with(&mut command, &Options::new().drain_limit(limit)).unwrap();
-        assert_eq!(tree.drain_limit, limit);
+        assert_eq!(tree.drain_limit.get(), limit);
         tree.close(&mut child).unwrap();
     }
 }
