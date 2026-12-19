@@ -609,23 +609,31 @@ fn ctrl_break_is_sent_only_when_chosen() {
     assert_eq!(child.wait().unwrap().code(), Some(0xC000_013A_u32 as i32));
 }
 
-/// Once the child has exited, or its `Child` is dropped, `request_stop`
-/// sends no Ctrl+Break: the group's ID is the child's PID. Were the event
-/// sent to the whole console, this test process would receive it too.
+/// Once the child has exited, `request_stop` sends no Ctrl+Break: the
+/// group's ID is the child's PID. The grandchild, left in the group, would
+/// receive it and exit.
 #[cfg(windows)]
 #[test]
 fn ctrl_break_is_not_sent_after_the_child_exits() {
     let options = Options::new().windows_ctrl_break(true);
-    let (mut child, mut tree) = child_tree::spawn_with(&mut fixture("sleeper"), &options).unwrap();
-    tree.kill().unwrap();
-    assert_eq!(
-        tree.wait_empty(&mut child, LIMIT).unwrap(),
-        TreeState::Empty
-    );
-    tree.request_stop().unwrap();
+    let (mut child, mut tree) = child_tree::spawn_with(&mut fixture("spawner"), &options).unwrap();
+    let (line, _eof) = after_marker(child.stdout.take().unwrap(), "spawned");
+    let grandchild: u32 = line.split_whitespace().nth(1).unwrap().parse().unwrap();
+    // Let the grandchild reach the console, then end the child alone.
+    thread::sleep(Duration::from_secs(1));
+    kill_pid(child.id());
+    child.wait().unwrap();
+    if let Err(error) = tree.request_stop() {
+        assert_eq!(error.raw_os_error(), Some(6), "{error}");
+    }
     drop(child);
-    tree.request_stop().unwrap();
-    thread::sleep(Duration::from_millis(300));
+    let _ = tree.request_stop();
+    thread::sleep(Duration::from_millis(500));
+    assert!(
+        process_alive(grandchild),
+        "Ctrl+Break reached the group after the child exited"
+    );
+    tree.kill().unwrap();
 }
 
 /// Without a console, `stop` skips the Ctrl+Break it cannot send and kills
