@@ -2,13 +2,15 @@
 categories = ["os", "os::unix-apis", "os::windows-apis", "asynchronous"]
 description = "Own a child process and its descendants with one API on Windows, Linux and macOS"
 edition = "2024"
+# Reads the OS crates through the workspace; see the file.
+exclude = ["tests/unsafe_scope.rs"]
 keywords = ["process", "child", "kill", "job-object", "cgroup"]
 license = "MIT OR Apache-2.0"
 name = "child-tree"
 readme = "README.md"
 repository = "https://github.com/fujimogn/child-tree"
 rust-version = "1.88"
-version = "0.1.1"
+version = "0.2.0"
 
 [dependencies.tokio]
 default-features = false
@@ -32,9 +34,13 @@ default-features = false
 features = ["std", "process", "fs", "system", "event"]
 version = "1"
 
+[target.'cfg(target_os = "macos")'.dependencies.child-tree-macos]
+path = "crates/child-tree-macos"
+version = "0.2.0"
+
 [target."cfg(windows)".dependencies.child-tree-windows]
 path = "crates/child-tree-windows"
-version = "0.1.1"
+version = "0.2.0"
 
 [workspace]
 members = ["crates/child-tree-windows", "crates/child-tree-macos"]

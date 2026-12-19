@@ -1,0 +1,94 @@
+# Changelog
+
+All notable changes to child-tree, child-tree-windows and child-tree-macos are
+documented here. The format is based on
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
+adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). The
+three crates are released together with the same version.
+
+## [Unreleased]
+
+## [0.2.0] - 2026-12-19
+
+The first release on crates.io. It breaks the 0.1 API; the
+[0.2.0 release notes](docs/release/v0-2-0.md) show how to move code over.
+
+### Added
+
+- `Tree::request_stop` and `Tree::wait_empty`, the steps of `stop`, so a
+  caller can ask, wait with its own limit and kill on its own terms (#1).
+- `Tree::wait_timeout`, which waits with a limit for the child alone and
+  leaves the rest of the tree untouched (#2).
+- `Tree::detach`, which stops holding the tree and leaves the rest running,
+  as dropping a std `Child` does, and `DetachError`, which hands the tree back
+  when a Linux cgroup cannot be released, shaped like `io::IntoInnerError`
+  (`into_inner`, `into_parts`, and a conversion into `io::Error`) (#3).
+- `Hash` for `TreeState`, `Backend`, `Escapes`, `FallbackReason` and
+  `Containment`.
+- `Options::drain_limit`, the wait for a killed tree in `stop` and `close`,
+  which was fixed at 5 seconds and stays 5 seconds by default (#4).
+- `TreeState`, with `Running`, `Unreaped` and `Empty` (#5).
+- `child_tree::tokio` with `spawn`, `spawn_with` and a `Tree` that has the
+  std `Tree`'s methods under the same names (#6).
+- `Options::windows_ctrl_break`, which makes `request_stop` send Ctrl+Break
+  to the child's console process group on Windows, after checking that the
+  child is still alive; off by default (#7).
+- `stop` kills at once, without waiting for the grace period, when the
+  polite request fails, on any OS (#7).
+- child-tree-windows: `Job::set_kill_on_close`, `wait_exit` and
+  `send_ctrl_break`; `adopt_tokio_child` returns a duplicate of the child's
+  handle, and `AdoptError::Hold` reports a failure to duplicate it.
+- child-tree-macos: `wait_exit`, a wait for a process to exit through a
+  kqueue.
+- On macOS and Windows, `close` and `wait_timeout` wake when the child exits
+  instead of at the next backoff step: `close` of a running child is about
+  half as long on macOS and a quarter shorter on Windows (#12, #13).
+- CI on Linux x86_64 and arm64, macOS and Windows, with the cgroup scenarios
+  in a delegated cgroup and a check of the MSRV (#9).
+- A test that fails on any `unsafe` outside the listed places (#10).
+
+### Changed
+
+- `Tree::is_empty` is replaced by `Tree::state` (#5).
+- `spawn_tokio`, `spawn_tokio_with`, `Tree::stop_async`, `Tree::close_async`
+  and `Tree::is_empty_tokio` are replaced by `child_tree::tokio` (#6).
+- On macOS `Stopped::observed` and `killed` are counted instead of `None`
+  (#5).
+- `Options` is no longer `#[non_exhaustive]`; its fields stay private.
+- child-tree-windows and child-tree-macos take any compatible release of
+  windows-sys 0.61 and libc 0.2 instead of one pinned release (#8).
+- On Linux, small procfs and cgroupfs files are read with fewer system
+  calls, and a cgroup's children are listed only when it has some: about a
+  third fewer user-mode instructions for `close` and `stop` with a cgroup
+  (#11).
+
+### Removed
+
+- child-tree-windows: `file_identity` and `FileIdentity`, which have nothing
+  to do with process trees (#8).
+
+### Fixed
+
+- A process group left with only zombies, whose parent is not the owner, no
+  longer keeps `close` and `stop` waiting until they time out (#5).
+- On macOS, `stop` and `kill` no longer fail with `EPERM` when the group
+  holds only zombies or exiting processes (#5).
+
+## [0.1.1] - 2026-12-19
+
+### Changed
+
+- Renamed from proctree to child-tree; `sweep_stale_cgroups` also removes
+  cgroups named by 0.1.0.
+- On Linux with a cgroup, `spawn` looks for early forks only in the owner's
+  and the tree's cgroups, so its cost no longer grows with the number of
+  processes on the machine.
+
+## [0.1.0] - 2026-12-19
+
+First public version, published on GitHub as proctree.
+
+[Unreleased]: https://github.com/fujimogn/child-tree/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/fujimogn/child-tree/compare/v0.1.1...v0.2.0
+[0.1.1]: https://github.com/fujimogn/child-tree/compare/v0.1.0...v0.1.1
+[0.1.0]: https://github.com/fujimogn/child-tree/releases/tag/v0.1.0

@@ -2,27 +2,26 @@
 //!
 //! A [`Job`] is created with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`: when its
 //! handle closes, including when the owning process dies, every process in
-//! the job is terminated. Spawn the child with `CREATE_SUSPENDED`, then call
-//! [`Job::adopt`] so that the child cannot create a descendant
-//! before it belongs to the job.
-//!
-//! [`file_identity`] reads the volume serial number, file index, and link
-//! count of an open file, which the standard library does not expose on
-//! Windows yet (`windows_by_handle`, rust-lang/rust#63010).
+//! the job is terminated. Spawn the child with [`SPAWN_FLAGS`], then call
+//! [`Job::adopt`], which resumes it, so that the child cannot create a
+//! descendant before it belongs to the job.
 
 #![cfg(windows)]
 
 use std::{
-    fs::File,
     io, mem,
     os::windows::io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle, RawHandle},
     ptr,
+    time::Duration,
 };
 
 use windows_sys::Win32::{
-    Foundation::{HANDLE, NTSTATUS, STATUS_NO_MORE_ENTRIES},
-    Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle},
+    Foundation::{
+        DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE, NTSTATUS, STATUS_NO_MORE_ENTRIES,
+        WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    },
     System::{
+        Console::{CTRL_BREAK_EVENT, GenerateConsoleCtrlEvent},
         JobObjects::{
             AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob,
             JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
@@ -31,7 +30,8 @@ use windows_sys::Win32::{
             TerminateJobObject,
         },
         Threading::{
-            CREATE_NEW_PROCESS_GROUP, CREATE_SUSPENDED, ResumeThread, THREAD_SUSPEND_RESUME,
+            CREATE_NEW_PROCESS_GROUP, CREATE_SUSPENDED, GetCurrentProcess, INFINITE, ResumeThread,
+            THREAD_SUSPEND_RESUME, WaitForSingleObject,
         },
     },
 };
@@ -106,6 +106,8 @@ pub enum AdoptError {
     NotSuspended(u32),
     /// Another OS call needed to find or resume the thread failed.
     Resume(io::Error),
+    /// The child's handle could not be duplicated for the caller.
+    Hold(io::Error),
 }
 
 impl std::fmt::Display for AdoptError {
@@ -124,6 +126,7 @@ impl std::fmt::Display for AdoptError {
                 "child was not suspended exactly once (suspend count {count})"
             ),
             Self::Resume(error) => write!(f, "cannot resume the child: {error}"),
+            Self::Hold(error) => write!(f, "cannot duplicate the child's handle: {error}"),
         }
     }
 }
@@ -134,7 +137,9 @@ impl From<AdoptError> for io::Error {
     fn from(error: AdoptError) -> Self {
         let kind = match &error {
             AdoptError::HandleUnavailable => io::ErrorKind::InvalidInput,
-            AdoptError::Assign(error) | AdoptError::Resume(error) => error.kind(),
+            AdoptError::Assign(error) | AdoptError::Resume(error) | AdoptError::Hold(error) => {
+                error.kind()
+            }
             AdoptError::ThreadCount(_) | AdoptError::NotSuspended(_) => io::ErrorKind::InvalidData,
         };
         io::Error::new(kind, error)
@@ -145,29 +150,46 @@ impl Job {
     /// Create a job with only `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` set.
     #[allow(unsafe_code)]
     pub fn new_kill_on_close() -> io::Result<Self> {
-        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        let size = u32::try_from(mem::size_of_val(&limits)).map_err(io::Error::other)?;
         // SAFETY: null attributes give a non-inheritable handle and null name an
         // unnamed job. A non-null result is a new handle that we own exactly
-        // once. `limits` is a live, correctly sized value of the class's type.
-        unsafe {
+        // once.
+        let job = unsafe {
             let raw = CreateJobObjectW(ptr::null(), ptr::null());
             if raw.is_null() {
                 return Err(io::Error::last_os_error());
             }
-            let handle = OwnedHandle::from_raw_handle(raw);
-            if SetInformationJobObject(
-                handle.as_raw_handle(),
+            Self {
+                handle: OwnedHandle::from_raw_handle(raw),
+            }
+        };
+        job.set_kill_on_close(true)?;
+        Ok(job)
+    }
+
+    /// Set or clear `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, the only limit a
+    /// job from [`Job::new_kill_on_close`] has. Once cleared, dropping the
+    /// job closes its handle and leaves its processes running, in the job.
+    #[allow(unsafe_code)]
+    pub fn set_kill_on_close(&self, kill: bool) -> io::Result<()> {
+        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        if kill {
+            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        }
+        let size = u32::try_from(mem::size_of_val(&limits)).map_err(io::Error::other)?;
+        // SAFETY: the job handle is owned by `self` and live for the call;
+        // `limits` is a live, correctly sized value of the class's type.
+        let ok = unsafe {
+            SetInformationJobObject(
+                self.handle.as_raw_handle(),
                 JobObjectExtendedLimitInformation,
                 (&raw const limits).cast(),
                 size,
-            ) == 0
-            {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(Self { handle })
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
         }
+        Ok(())
     }
 
     /// Assign a child spawned with [`SPAWN_FLAGS`] to this job and resume its
@@ -189,29 +211,58 @@ impl Job {
     /// Walking them needs `PROCESS_QUERY_INFORMATION` on the process handle,
     /// which the handles of std and tokio children have.
     pub fn adopt(&self, child: &impl AsHandle) -> Result<(), AdoptError> {
-        self.adopt_raw(child.as_handle().as_raw_handle())
+        self.adopt_raw(child.as_handle().as_raw_handle(), false)
+            .map(|_| ())
     }
 
     /// [`Job::adopt`] for a tokio child. A child that tokio has already
     /// reaped has no handle and is reported as [`AdoptError::HandleUnavailable`].
+    ///
+    /// tokio's `Child` does not lend its handle, so this also returns a
+    /// duplicate of it, with the same access: while it is open, the child's
+    /// PID cannot be reused, and [`wait_exit`] can wait on it.
     #[cfg(feature = "tokio")]
-    pub fn adopt_tokio_child(&self, child: &tokio::process::Child) -> Result<(), AdoptError> {
+    pub fn adopt_tokio_child(
+        &self,
+        child: &tokio::process::Child,
+    ) -> Result<OwnedHandle, AdoptError> {
         // While `child` is borrowed it cannot be reaped, so the handle stays
         // open for the whole call.
         let process = child.raw_handle().ok_or(AdoptError::HandleUnavailable)?;
-        self.adopt_raw(process)
+        self.adopt_raw(process, true)?
+            .ok_or(AdoptError::HandleUnavailable)
     }
 
     /// `process` must be a process handle that stays open for the whole call:
-    /// the public entries pass a handle borrowed from a live child.
+    /// the public entries pass a handle borrowed from a live child. With
+    /// `hold`, a duplicate of it is returned.
     #[allow(unsafe_code)]
-    fn adopt_raw(&self, process: RawHandle) -> Result<(), AdoptError> {
+    fn adopt_raw(&self, process: RawHandle, hold: bool) -> Result<Option<OwnedHandle>, AdoptError> {
         // SAFETY: the callers borrow `process` from a child that cannot be
         // reaped during the call, so it is a live process handle throughout.
-        // Each thread handle `NtGetNextThread` returns on success is new and
-        // owned exactly once, and is closed on drop; the handle passed as the
-        // cursor stays open until the next call returns.
+        // The duplicate and each thread handle `NtGetNextThread` returns on
+        // success are new and owned exactly once, and are closed on drop; the
+        // handle passed as the cursor stays open until the next call returns.
         unsafe {
+            let held = if hold {
+                let mut duplicate: HANDLE = ptr::null_mut();
+                let current = GetCurrentProcess();
+                if DuplicateHandle(
+                    current,
+                    process,
+                    current,
+                    &raw mut duplicate,
+                    0,
+                    0,
+                    DUPLICATE_SAME_ACCESS,
+                ) == 0
+                {
+                    return Err(AdoptError::Hold(io::Error::last_os_error()));
+                }
+                Some(OwnedHandle::from_raw_handle(duplicate))
+            } else {
+                None
+            };
             if AssignProcessToJobObject(self.handle.as_raw_handle(), process) == 0 {
                 return Err(AdoptError::Assign(io::Error::last_os_error()));
             }
@@ -253,8 +304,8 @@ impl Job {
             if previous != 1 {
                 return Err(AdoptError::NotSuspended(previous));
             }
+            Ok(held)
         }
-        Ok(())
     }
 
     /// Terminate every process in the job with `exit_code`.
@@ -329,39 +380,55 @@ impl Job {
     }
 }
 
-/// What identifies an open file on its volume, and how many names it has.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[non_exhaustive]
-pub struct FileIdentity {
-    /// Serial number of the volume that holds the file.
-    pub volume_serial_number: u32,
-    /// 64-bit file index, unique on the volume for NTFS. ReFS may need the
-    /// 128-bit index, which this value does not carry.
-    pub file_index: u64,
-    /// Number of hard links to the file.
-    pub link_count: u32,
+/// Wait up to `limit` for the process behind `process` to exit, without
+/// reaping it. Returns `true` once it has exited, or if it already has, and
+/// `false` when `limit` runs out first. The limit is rounded up to whole
+/// milliseconds; a limit of about 49 days or more waits without one.
+pub fn wait_exit(process: &impl AsHandle, limit: Duration) -> io::Result<bool> {
+    wait_raw(process.as_handle().as_raw_handle(), limit)
 }
 
-/// Read the identity of an open file (or directory) through its handle.
-///
-/// Compare `volume_serial_number` and `file_index` to tell whether two handles
-/// name one file. Do not include `link_count`, which changes when a hard link
-/// is added or removed. The identity is not a durable proof: an index may be
-/// reused after the file is deleted. Comparing identities is not an atomic
-/// compare-and-replace; the file may change between the read and any later
-/// operation. On ReFS the 64-bit index may not be unique; the 128-bit
-/// `FILE_ID_INFO` would be needed there.
+/// `process` must stay open for the whole call, as for `adopt_raw`.
 #[allow(unsafe_code)]
-pub fn file_identity(file: &File) -> io::Result<FileIdentity> {
-    let mut info = BY_HANDLE_FILE_INFORMATION::default();
-    // SAFETY: `file` owns a live handle for the call and `info` is a
-    // writable value of the type the API fills.
-    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &raw mut info) } == 0 {
+fn wait_raw(process: RawHandle, limit: Duration) -> io::Result<bool> {
+    let millis = limit
+        .as_nanos()
+        .div_ceil(1_000_000)
+        .try_into()
+        .unwrap_or(INFINITE);
+    // SAFETY: `process` is borrowed from a live handle for the whole call and
+    // is only waited on.
+    match unsafe { WaitForSingleObject(process, millis) } {
+        WAIT_OBJECT_0 => Ok(true),
+        WAIT_TIMEOUT => Ok(false),
+        WAIT_FAILED => Err(io::Error::last_os_error()),
+        other => Err(io::Error::other(format!(
+            "WaitForSingleObject returned {other:#x}"
+        ))),
+    }
+}
+
+/// Send `CTRL_BREAK_EVENT` to the console process group `process_group`, the
+/// process ID of a live process started with [`NEW_PROCESS_GROUP`]. Pass
+/// only such a PID, and hold a handle to that process so that the PID cannot
+/// have been reused: the console treats a group ID that no live process
+/// leads in ways that are not documented. The event
+/// reaches only the members of that group attached to this process's
+/// console: a process started with `CREATE_NO_WINDOW`, `DETACHED_PROCESS` or
+/// `CREATE_NEW_CONSOLE`, one that has started a group of its own, or one
+/// still starting and not yet on the console does not receive it. Fails
+/// when this process has no console. A process that
+/// has no handler for the event exits, as with Ctrl+Break in a console;
+/// a handler may ignore it.
+#[allow(unsafe_code)]
+pub fn send_ctrl_break(process_group: u32) -> io::Result<()> {
+    if process_group == 0 {
+        // 0 names every process on this console, this one included.
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    // SAFETY: the call takes two integers and touches no memory of ours.
+    if unsafe { GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, process_group) } == 0 {
         return Err(io::Error::last_os_error());
     }
-    Ok(FileIdentity {
-        volume_serial_number: info.dwVolumeSerialNumber,
-        file_index: (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
-        link_count: info.nNumberOfLinks,
-    })
+    Ok(())
 }

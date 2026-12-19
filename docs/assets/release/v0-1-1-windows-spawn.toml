@@ -1,4 +1,4 @@
-# Measurement: packages/child-tree/docs/measurements/windows-spawn.md
+# Measurement: docs/measurements/windows-spawn.md
 # Windows 11 VM, 8 vCPU, Rust 1.100.1 release, below-normal priority, one run at a time.
 # Each run is 200 spawns of a suspended child, Job::adopt, terminate and wait.
 # Bars: median over the three A/B pairs of each run's p50 of the whole spawn
@@ -14,15 +14,15 @@ summary = "speedup"
 
 [before]
 value = 21608.1
-source = "packages/child-tree/docs/measurements/windows-spawn.md:36-40"
+source = "docs/measurements/windows-spawn.md:36-40"
 
 [after]
 value = 1643.2
-source = "packages/child-tree/docs/measurements/windows-spawn.md:37-41"
+source = "docs/measurements/windows-spawn.md:37-41"
 
 [aa]
 value = 251.0
-source = "packages/child-tree/docs/measurements/windows-spawn.md:34-35"
+source = "docs/measurements/windows-spawn.md:34-35"
 
 [theme]
 mode = "light-dark"

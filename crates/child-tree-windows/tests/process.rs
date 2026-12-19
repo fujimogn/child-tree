@@ -15,7 +15,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use child_tree_windows::{AdoptError, Job, NEW_PROCESS_GROUP, SPAWN_FLAGS, file_identity};
+use child_tree_windows::{AdoptError, Job, NEW_PROCESS_GROUP, SPAWN_FLAGS};
 
 const ROLE: &str = "CHILD_TREE_JOB_ROLE";
 const LIMIT: Duration = Duration::from_secs(20);
@@ -372,35 +372,6 @@ fn tokio_child_is_adopted() {
     });
 }
 
-/// File identity: the same file through two handles and a hard link, and a
-/// different file, are told apart; the link count follows hard links.
-#[test]
-fn file_identity_names_one_file() {
-    let directory =
-        std::env::temp_dir().join(format!("child-tree-file-identity-{}", std::process::id()));
-    std::fs::create_dir_all(&directory).unwrap();
-    let first = directory.join("first");
-    let second = directory.join("second");
-    let link = directory.join("link");
-    std::fs::write(&first, b"a").unwrap();
-    std::fs::write(&second, b"b").unwrap();
-    let a = file_identity(&std::fs::File::open(&first).unwrap()).unwrap();
-    assert_eq!(a.link_count, 1);
-    assert_eq!(
-        a,
-        file_identity(&std::fs::File::open(&first).unwrap()).unwrap()
-    );
-    let b = file_identity(&std::fs::File::open(&second).unwrap()).unwrap();
-    assert_ne!(
-        (a.volume_serial_number, a.file_index),
-        (b.volume_serial_number, b.file_index)
-    );
-    std::fs::hard_link(&first, &link).unwrap();
-    let linked = file_identity(&std::fs::File::open(&link).unwrap()).unwrap();
-    assert_eq!((linked.file_index, linked.link_count), (a.file_index, 2));
-    std::fs::remove_dir_all(&directory).unwrap();
-}
-
 /// The spawn flags only suspend the child. Whether the child gets its own
 /// console process group (and so stops receiving Ctrl+C) is the caller's
 /// choice, made by adding `NEW_PROCESS_GROUP`.
@@ -410,4 +381,20 @@ fn spawn_flags_leave_the_process_group_to_the_caller() {
     const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
     assert_eq!(SPAWN_FLAGS, CREATE_SUSPENDED);
     assert_eq!(NEW_PROCESS_GROUP, CREATE_NEW_PROCESS_GROUP);
+}
+
+/// `wait_exit` returns `false` at its limit and `true` once the process
+/// exits, without reaping it.
+#[test]
+fn wait_exit_waits_with_a_limit() {
+    let job = Job::new_kill_on_close().unwrap();
+    let mut child = spawn_owned(&job, "sleeper");
+    assert!(!child_tree_windows::wait_exit(&child, Duration::from_millis(100)).unwrap());
+    assert!(child.try_wait().unwrap().is_none());
+    job.terminate(EXIT_CODE).unwrap();
+    let started = Instant::now();
+    assert!(child_tree_windows::wait_exit(&child, LIMIT).unwrap());
+    assert!(started.elapsed() < LIMIT);
+    assert!(child_tree_windows::wait_exit(&child, Duration::ZERO).unwrap());
+    assert_eq!(child.wait().unwrap().code(), Some(EXIT_CODE as i32));
 }

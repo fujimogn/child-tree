@@ -5,7 +5,8 @@
 //! signals go to the whole group, so a descendant is held while it stays in
 //! the group. The group's ID stays reserved while any member, the unreaped
 //! leader included, is alive; once the group is seen empty the ID may be
-//! reused, so no signal is sent again.
+//! reused, so no signal is sent again. The same holds once only zombies are
+//! left: the tree stops signalling and reports [`TreeState::Unreaped`].
 //!
 //! On Linux the child is also moved into a cgroup of its own when the caller
 //! sits in a delegated cgroup, which holds descendants that leave the group.
@@ -22,14 +23,21 @@ use rustix::process::{Pid, Signal, kill_process_group, test_kill_process_group};
 use crate::FallbackReason;
 #[cfg(target_os = "linux")]
 use crate::linux_sys::{self, Cgroup, Ledger, Pending};
-use crate::{Backend, Containment, Escapes, Options};
+use crate::{Backend, Containment, Escapes, Options, TreeState};
 
 #[derive(Debug)]
 pub(crate) struct Tree {
     leader: u32,
     group: Pid,
-    /// The group was seen empty; its ID may since have been reused.
-    empty: bool,
+    /// The group was seen empty or holding only zombies. Once settled, no
+    /// signal is sent again, since the ID may be reused once the zombies are
+    /// reaped.
+    settled: Option<TreeState>,
+    /// How often the members are scanned for zombies: a scan reads every
+    /// process, so it is spaced out while live members remain.
+    scan: Scan,
+    /// The tree was handed back to the system; dropping it does nothing.
+    detached: bool,
     #[cfg(target_os = "linux")]
     cgroup: Option<Cgroup>,
     #[cfg(target_os = "linux")]
@@ -134,7 +142,9 @@ impl Hold {
             Ok(Tree {
                 leader,
                 group,
-                empty: false,
+                settled: None,
+                scan: Scan::new(),
+                detached: false,
                 cgroup,
                 fallback,
                 ledger: Ledger::default(),
@@ -144,7 +154,9 @@ impl Hold {
         Ok(Tree {
             leader,
             group,
-            empty: false,
+            settled: None,
+            scan: Scan::new(),
+            detached: false,
         })
     }
 }
@@ -215,35 +227,69 @@ impl Tree {
         self.signal(Signal::TERM)
     }
 
-    pub(crate) fn is_empty(&mut self) -> io::Result<bool> {
+    /// What the group was settled as, for tests.
+    #[cfg(test)]
+    pub(crate) fn settled(&self) -> Option<TreeState> {
+        self.settled
+    }
+
+    /// The state of the tree once its leader has been reaped.
+    pub(crate) fn state(&mut self) -> io::Result<TreeState> {
         self.refresh_ledger();
         #[cfg(target_os = "linux")]
         {
             self.ledger.reap();
+            // A cgroup does not count zombies as members.
             if let Some(cgroup) = &self.cgroup
                 && (cgroup.populated()? || !self.ledger.is_empty())
             {
-                return Ok(false);
+                return Ok(TreeState::Running);
             }
         }
-        self.group_is_empty()
+        self.group_state()
     }
 
-    /// Whether no process is left in the group, remembered once seen so
-    /// that a reused group ID is never mistaken for the tree.
-    fn group_is_empty(&mut self) -> io::Result<bool> {
-        if self.empty {
-            return Ok(true);
+    /// The state of the process group, remembered once settled so that a
+    /// reused group ID is never mistaken for the tree.
+    fn group_state(&mut self) -> io::Result<TreeState> {
+        if let Some(state) = self.settled {
+            return Ok(state);
         }
         match test_kill_process_group(self.group) {
-            Ok(()) => Ok(false),
+            // Linux accepts a signal to a zombie; macOS reports EPERM for it.
+            #[cfg(target_os = "linux")]
+            Ok(()) => self.zombies_only(),
+            #[cfg(not(target_os = "linux"))]
+            Ok(()) => Ok(TreeState::Running),
             Err(rustix::io::Errno::SRCH) => {
-                self.empty = true;
-                Ok(true)
+                self.settled = Some(TreeState::Empty);
+                Ok(TreeState::Empty)
             }
-            // A member owned by another user still exists.
-            Err(rustix::io::Errno::PERM) => Ok(false),
+            // A zombie, or a member owned by another user.
+            Err(rustix::io::Errno::PERM) => self.zombies_only(),
             Err(error) => Err(error.into()),
+        }
+    }
+
+    /// `Unreaped` when every member of the group is a zombie, settled so
+    /// that no signal is sent again; otherwise `Running`.
+    fn zombies_only(&mut self) -> io::Result<TreeState> {
+        if !self.scan.due() {
+            return Ok(TreeState::Running);
+        }
+        let group = self.group.as_raw_nonzero().get();
+        // A scan reads each member at a different moment, so it is not a
+        // snapshot: a member that forks while the scan passes may be missed.
+        // Settling is final, so a second scan must agree.
+        match group_zombies(group)
+            .filter(|&zombies| zombies)
+            .and(group_zombies(group))
+        {
+            Some(true) => {
+                self.settled = Some(TreeState::Unreaped);
+                Ok(TreeState::Unreaped)
+            }
+            _ => Ok(TreeState::Running),
         }
     }
 
@@ -259,7 +305,7 @@ impl Tree {
                     .filter(|&pid| reader.read(pid).is_some_and(|stat| stat.state != b'Z'))
                     .count()
             }
-            None if self.empty => return Some(0),
+            None if self.settled.is_some() => return Some(0),
             // The scan already read each member's state.
             None => linux_sys::group_members(self.group.as_raw_nonzero().get())
                 .into_iter()
@@ -269,8 +315,22 @@ impl Tree {
         u32::try_from(live).ok()
     }
 
-    /// macOS has no safe way to count members here.
-    #[cfg(not(target_os = "linux"))]
+    /// Live members, counted on macOS with `proc_listpgrppids`.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn count(&self) -> Option<u32> {
+        if self.settled.is_some() {
+            return Some(0);
+        }
+        let members = macos_members(self.group.as_raw_nonzero().get())?;
+        let live = members
+            .into_iter()
+            .filter(|&pid| child_tree_macos::pid_info(pid).is_ok_and(|info| !exited(&info)))
+            .count();
+        u32::try_from(live).ok()
+    }
+
+    /// Other Unix systems have no way to count members here.
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     pub(crate) fn count(&self) -> Option<u32> {
         None
     }
@@ -293,6 +353,23 @@ impl Tree {
     #[cfg(not(target_os = "linux"))]
     pub(crate) fn finish(&mut self) {}
 
+    /// Stop holding the tree and leave what is left running. With a cgroup,
+    /// its members go back to this process's cgroup and the cgroup is
+    /// removed; if that fails, nothing changes and the error is returned.
+    pub(crate) fn detach(&mut self) -> io::Result<()> {
+        #[cfg(target_os = "linux")]
+        {
+            if let Some(cgroup) = &self.cgroup {
+                cgroup.release()?;
+            }
+            self.cgroup = None;
+            // Members already orphaned to this process stay its children.
+            self.ledger = Ledger::default();
+        }
+        self.detached = true;
+        Ok(())
+    }
+
     /// Record current members while the subreaper is on, so that those
     /// orphaned to this process can be reaped.
     fn refresh_ledger(&mut self) {
@@ -305,7 +382,7 @@ impl Tree {
                 .as_ref()
                 .map(Cgroup::members)
                 .unwrap_or_default();
-            if !self.empty {
+            if self.settled.is_none() {
                 let group = self.group.as_raw_nonzero().get();
                 // Only the processes that can belong to the tree are looked
                 // at when there is a cgroup; otherwise every process.
@@ -326,13 +403,21 @@ impl Tree {
     }
 
     fn signal(&mut self, signal: Signal) -> io::Result<()> {
-        if self.empty {
+        if self.settled.is_some() {
             return Ok(());
         }
         match kill_process_group(self.group, signal) {
             Ok(()) => Ok(()),
             Err(rustix::io::Errno::SRCH) => {
-                self.empty = true;
+                self.settled = Some(TreeState::Empty);
+                Ok(())
+            }
+            // macOS refuses a signal to a group of zombies: nothing is left
+            // to stop. The group is not settled, since the leader may be one
+            // of them and still unreaped.
+            Err(rustix::io::Errno::PERM)
+                if group_zombies(self.group.as_raw_nonzero().get()) == Some(true) =>
+            {
                 Ok(())
             }
             Err(error) => Err(error.into()),
@@ -340,9 +425,85 @@ impl Tree {
     }
 }
 
+/// Spaces out the scans for zombies, which read every process on Linux:
+/// counting the calls that would scan, it scans on the 1st, 2nd, 4th and
+/// 8th, then on every 16th. A count, not a clock, keeps the tree small and
+/// reads no time; with the waits' backoff the 16th call comes after about
+/// 160 ms at most.
+#[derive(Debug)]
+struct Scan(u32);
+
+impl Scan {
+    fn new() -> Self {
+        Self(0)
+    }
+
+    fn due(&mut self) -> bool {
+        self.0 = self.0.saturating_add(1);
+        self.0.is_power_of_two() && self.0 <= 8 || self.0.is_multiple_of(16)
+    }
+}
+
+/// Whether the group has members and all of them are zombies (on macOS, or
+/// exiting); `None` when the members cannot be read.
+#[cfg(target_os = "linux")]
+fn group_zombies(group: i32) -> Option<bool> {
+    let members = linux_sys::group_members(group);
+    Some(!members.is_empty() && members.iter().all(|(_, stat)| stat.state == b'Z'))
+}
+
+#[cfg(target_os = "macos")]
+fn group_zombies(group: i32) -> Option<bool> {
+    let members = macos_members(group)?;
+    let mut zombies = 0;
+    for &pid in &members {
+        match child_tree_macos::pid_info(pid) {
+            Ok(info) if exited(&info) => zombies += 1,
+            // A member that exited and was reaped since the listing.
+            Err(error) if error.raw_os_error() == Some(rustix::io::Errno::SRCH.raw_os_error()) => {}
+            _ => return Some(false),
+        }
+    }
+    Some(zombies > 0)
+}
+
+/// A zombie, or a process already exiting, which macOS also refuses to
+/// signal and which becomes a zombie next.
+#[cfg(target_os = "macos")]
+fn exited(info: &child_tree_macos::ProcessInfo) -> bool {
+    info.zombie || info.in_exit
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn group_zombies(_: i32) -> Option<bool> {
+    None
+}
+
+/// The members of a process group, retried with a larger buffer while the
+/// result may be cut short.
+#[cfg(target_os = "macos")]
+fn macos_members(group: i32) -> Option<Vec<i32>> {
+    use child_tree_macos::GroupMembers;
+    let mut buffer = vec![0; 64];
+    loop {
+        match child_tree_macos::group_members(group, &mut buffer).ok()? {
+            GroupMembers::Empty => return Some(Vec::new()),
+            GroupMembers::Complete(count) => {
+                buffer.truncate(count);
+                return Some(buffer);
+            }
+            _ if buffer.len() >= 1 << 20 => return None,
+            _ => buffer.resize(buffer.len() * 4, 0),
+        }
+    }
+}
+
 impl Drop for Tree {
     /// Kill and hand what is left to the pending list; never rescan here.
     fn drop(&mut self) {
+        if self.detached {
+            return;
+        }
         #[cfg(target_os = "linux")]
         {
             if let Some(cgroup) = &self.cgroup {
@@ -410,9 +571,13 @@ mod tests {
 
 impl Tree {
     /// Wait up to `limit` for the leader to exit, waking as soon as it does.
-    /// The caller has checked that the leader is not reaped yet. Returns at
-    /// once where the leader cannot be watched.
-    pub(crate) fn wait_leader(&self, limit: std::time::Duration) {
+    /// The caller has checked that the leader is not reaped yet. Returns
+    /// false at once where the leader cannot be watched.
+    pub(crate) fn wait_leader(
+        &self,
+        _leader: &std::process::Child,
+        limit: std::time::Duration,
+    ) -> bool {
         #[cfg(target_os = "linux")]
         {
             use rustix::{
@@ -420,15 +585,22 @@ impl Tree {
                 process::{PidfdFlags, pidfd_open},
             };
             let Ok(pidfd) = pidfd_open(self.group, PidfdFlags::empty()) else {
-                return;
+                return false;
             };
             let timeout = Timespec::try_from(limit).unwrap_or(Timespec {
                 tv_sec: i64::MAX,
                 tv_nsec: 0,
             });
-            let _ = poll(&mut [PollFd::new(&pidfd, PollFlags::IN)], Some(&timeout));
+            poll(&mut [PollFd::new(&pidfd, PollFlags::IN)], Some(&timeout)).is_ok()
         }
-        #[cfg(not(target_os = "linux"))]
-        let _ = limit;
+        #[cfg(target_os = "macos")]
+        {
+            child_tree_macos::wait_exit(self.group.as_raw_nonzero().get(), limit).is_ok()
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = limit;
+            false
+        }
     }
 }

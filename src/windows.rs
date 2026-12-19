@@ -6,13 +6,17 @@
 
 use std::{
     io,
-    os::windows::process::CommandExt,
+    os::windows::{
+        io::{AsHandle, OwnedHandle},
+        process::CommandExt,
+    },
     process::{Child, Command},
+    time::Duration,
 };
 
 use child_tree_windows::{Job, NEW_PROCESS_GROUP, SPAWN_FLAGS};
 
-use crate::{Backend, Containment, Escapes, Options};
+use crate::{Backend, Containment, Escapes, Options, TreeState};
 
 /// child-tree's own flags plus the caller's extra flags.
 fn creation_flags(options: &Options) -> u32 {
@@ -25,12 +29,18 @@ const KILLED_EXIT_CODE: u32 = 1;
 #[derive(Debug)]
 pub(crate) struct Tree {
     leader: u32,
+    /// Keeps the leader's PID, the console process group's ID, from reuse.
+    handle: OwnedHandle,
     job: Job,
+    ctrl_break: bool,
 }
 
 impl Tree {
-    /// The backoff in `close` is short enough on Windows; nothing to watch.
-    pub(crate) fn wait_leader(&self, _limit: std::time::Duration) {}
+    /// Wait up to `limit` for the leader to exit, waking as soon as it does.
+    /// The caller has checked that the leader is not reaped yet.
+    pub(crate) fn wait_leader(&self, leader: &Child, limit: std::time::Duration) -> bool {
+        child_tree_windows::wait_exit(leader, limit).is_ok()
+    }
 }
 
 pub(crate) fn spawn(command: &mut Command, options: &Options) -> io::Result<(Child, Tree)> {
@@ -42,7 +52,23 @@ pub(crate) fn spawn(command: &mut Command, options: &Options) -> io::Result<(Chi
         return Err(error.into());
     }
     let leader = child.id();
-    Ok((child, Tree { leader, job }))
+    let handle = match child.as_handle().try_clone_to_owned() {
+        Ok(handle) => handle,
+        Err(error) => {
+            let _ = job.terminate(KILLED_EXIT_CODE);
+            let _ = child.wait();
+            return Err(error);
+        }
+    };
+    Ok((
+        child,
+        Tree {
+            leader,
+            handle,
+            job,
+            ctrl_break: options.windows_ctrl_break,
+        },
+    ))
 }
 
 #[cfg(feature = "tokio")]
@@ -52,14 +78,25 @@ pub(crate) fn spawn_tokio(
 ) -> io::Result<(tokio::process::Child, Tree)> {
     let job = Job::new_kill_on_close()?;
     let mut child = command.creation_flags(creation_flags(options)).spawn()?;
-    if let Err(error) = job.adopt_tokio_child(&child) {
-        let _ = child.start_kill();
-        return Err(error.into());
-    }
+    let handle = match job.adopt_tokio_child(&child) {
+        Ok(handle) => handle,
+        Err(error) => {
+            let _ = child.start_kill();
+            return Err(error.into());
+        }
+    };
     let leader = child
         .id()
         .ok_or_else(|| io::Error::other("the child exited before it could be held"))?;
-    Ok((child, Tree { leader, job }))
+    Ok((
+        child,
+        Tree {
+            leader,
+            handle,
+            job,
+            ctrl_break: options.windows_ctrl_break,
+        },
+    ))
 }
 
 impl Tree {
@@ -82,17 +119,38 @@ impl Tree {
         }
     }
 
+    /// Clear kill-on-close, so that closing the job when the tree drops
+    /// leaves its processes running. They stay in the job.
+    pub(crate) fn detach(&mut self) -> io::Result<()> {
+        self.job.set_kill_on_close(false)
+    }
+
     pub(crate) fn kill(&mut self) -> io::Result<()> {
         self.job.terminate(KILLED_EXIT_CODE)
     }
 
-    /// Windows has no polite stop signal; the caller asks the child itself.
+    /// Windows has no polite stop signal: Ctrl+Break to the leader's console
+    /// process group when the caller opted in, else nothing. It is sent only
+    /// while the leader is alive, since the group is named by the leader's
+    /// PID, and while the job holds a process.
     pub(crate) fn request_stop(&mut self) -> io::Result<()> {
-        Ok(())
+        if !self.ctrl_break
+            || child_tree_windows::wait_exit(&self.handle, Duration::ZERO)?
+            || self.job.counts()?.active == 0
+        {
+            return Ok(());
+        }
+        child_tree_windows::send_ctrl_break(self.leader)
     }
 
-    pub(crate) fn is_empty(&mut self) -> io::Result<bool> {
-        Ok(self.job.counts()?.active == 0)
+    /// A job does not count a process that has exited, so a tree never
+    /// reports `Unreaped`.
+    pub(crate) fn state(&mut self) -> io::Result<TreeState> {
+        Ok(if self.job.counts()?.active == 0 {
+            TreeState::Empty
+        } else {
+            TreeState::Running
+        })
     }
 
     pub(crate) fn count(&self) -> Option<u32> {

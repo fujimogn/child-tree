@@ -1,0 +1,30 @@
+{
+  "schema_version": 1,
+  "diagram_type": "workflow",
+  "meta": { "title": "child-tree", "subtitle": "stop in steps, or choose after the child", "output": "steps.html", "quality_profile": "showcase" },
+  "lanes": [
+    { "id": "stop", "label": "stop(child, grace)" },
+    { "id": "choose", "label": "wait_timeout, then choose" },
+    { "id": "fail", "label": "failed or out of time" }
+  ],
+  "phases": [],
+  "groups": [],
+  "mainPath": ["s-req", "s-wait", "s-kill", "s-drain"],
+  "nodes": [
+    { "id": "s-req", "lane": "stop", "col": 0, "type": "frontend", "label": "request_stop", "sublabel": "polite request" },
+    { "id": "s-wait", "lane": "stop", "col": 2, "type": "backend", "label": "wait_empty", "sublabel": "up to grace" },
+    { "id": "s-kill", "lane": "stop", "col": 4, "type": "security", "label": "kill", "sublabel": "every member" },
+    { "id": "s-drain", "lane": "stop", "col": 5, "type": "backend", "label": "wait_empty", "sublabel": "up to drain_limit" },
+    { "id": "c-wait", "lane": "choose", "col": 0, "type": "frontend", "label": "wait_timeout", "sublabel": "the child alone" },
+    { "id": "c-detach", "lane": "choose", "col": 3, "type": "database", "label": "detach", "sublabel": "rest runs on" },
+    { "id": "c-close", "lane": "fail", "col": 3, "type": "security", "label": "close", "sublabel": "kill and wait" }
+  ],
+  "edges": [
+    { "id": "req-wait", "from": "s-req", "to": "s-wait" },
+    { "id": "wait-kill", "from": "s-wait", "to": "s-kill", "label": "running", "variant": "emphasis" },
+    { "id": "kill-drain", "from": "s-kill", "to": "s-drain" },
+    { "id": "wait-detach", "from": "c-wait", "to": "c-detach", "label": "succeeded" },
+    { "id": "wait-close", "from": "c-wait", "to": "c-close", "label": "failed / None", "variant": "emphasis", "fromSide": "bottom", "toSide": "left", "route": "drop" }
+  ],
+  "cards": []
+}

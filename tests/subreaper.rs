@@ -10,7 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use child_tree::linux;
+use child_tree::{TreeState, linux};
 
 const ROLE: &str = "CHILD_TREE_ROLE";
 const LIMIT: Duration = Duration::from_secs(20);
@@ -75,7 +75,7 @@ fn subreaper_reaps_orphans_of_the_tree_only() {
     }
     tree.kill().unwrap();
     let until = Instant::now() + LIMIT;
-    while !tree.is_empty(&mut child).unwrap() {
+    while tree.state(&mut child).unwrap() == TreeState::Running {
         assert!(
             Instant::now() < until,
             "the orphan zombie kept the tree alive"
