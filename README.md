@@ -15,10 +15,11 @@ descendant with the strongest mechanism the OS offers, and stops the whole
 tree when you ask, when you close it, or when the tree is dropped. One API
 covers Windows, Linux and macOS, with `std::process` and `tokio::process`.
 
-child-tree is pre-1.0. Version 0.2 will settle the public API and be the
-first release on crates.io. Formerly published as proctree on GitHub; 0.1.1
-is the first version under this name. [Quick start](#quick-start) adds it to a
-project.
+child-tree is pre-1.0. Version 0.2 settles the public API and is the first
+release on crates.io; [CHANGELOG.md](CHANGELOG.md) lists what changed from
+0.1, and the [0.2.0 release notes](docs/release/v0-2-0.md) show how to move
+code over. Formerly published as proctree on GitHub. [Quick start](#quick-start)
+adds it to a project.
 
 ## Stop a whole process tree with one call
 
@@ -52,8 +53,32 @@ fn main() -> std::io::Result<()> {
 }
 ```
 
-With the `tokio` feature, `spawn_tokio`, `stop_async` and `close_async` do the
-same for `tokio::process` without blocking the runtime.
+With the `tokio` feature, `child_tree::tokio::{spawn, Tree}` do the same for
+`tokio::process`, with the same method names; those that wait are `async` and
+do not block the runtime.
+
+### Stop in steps, or let the rest run
+
+`stop` is made of steps you can also call yourself: `request_stop` asks
+politely and returns, `wait_empty` waits with your own limit and kills
+nothing, and `kill` kills at once. `wait_timeout` waits for the child alone;
+when it exits, its descendants may still run, and you choose what happens to
+them:
+
+```rust
+use std::{process::Command, time::Duration};
+
+fn main() -> std::io::Result<()> {
+    let (mut child, mut tree) = child_tree::spawn(&mut Command::new("installer"))?;
+    match tree.wait_timeout(&mut child, Duration::from_secs(60))? {
+        // Done: leave the services it started running, as std does.
+        Some(status) if status.success() => tree.detach().map_err(|error| error.into_error())?,
+        // Failed or out of time: stop everything it started.
+        _ => tree.close(&mut child)?,
+    }
+    Ok(())
+}
+```
 
 ## Spawn stays fast on a busy machine
 
@@ -66,11 +91,11 @@ number of processes ([0.1.1 release notes](docs/release/v0-1-1.md#performance)).
 
 ## Quick start
 
-1. Add the dependency (child-tree is not on crates.io yet):
+1. Add the dependency:
 
    ```toml
    [dependencies]
-   child-tree = { git = "https://github.com/fujimogn/child-tree", tag = "v0.1.1" }
+   child-tree = "0.2"
    # optional: features = ["tokio"]
    ```
 
@@ -92,7 +117,10 @@ code that needs a guarantee can check it instead of assuming it.
 | Backend | Job Object (kill on close) | cgroup v2 of its own | process group led by the child |
 | Descendant that calls `setsid` / `setpgid` | stopped | stopped, except one that left the group and either lost its parent before the move or moved itself out of the tree's cgroups ([spawn race](#the-spawn-race)) | **not** stopped |
 | Owner process crashes | descendants stop | descendants remain until `linux::sweep_stale_cgroups` | descendants remain |
-| Polite stop in `stop` | none: ask the child first (close stdin, send a message) | `SIGTERM` to every member and to the group | `SIGTERM` to the group |
+| Polite stop (`request_stop`, first step of `stop`) | none: ask the child first (close stdin, send a message) | `SIGTERM` to every member and to the group | `SIGTERM` to the group |
+| After `detach` | the processes stay in the Job, which no longer kills them on close | the members move back to your cgroup and the tree's cgroup is removed; if that fails, `detach` returns the tree unchanged | nothing is sent |
+| `TreeState::Unreaped` (only zombies left, reaped by a parent outside the tree) | never: a Job does not count exited processes | for a group member outside the cgroup | yes |
+| `Stopped::observed` and `killed` | counted | counted (cgroup members) | counted |
 | `Containment::escapes` | `All` | `AllExceptSpawnRace` | `NotStopped` |
 
 On every OS the child is put in a **new process group**, so a terminal's
@@ -103,7 +131,8 @@ stopped.
 
 - **Process groups and reused PIDs.** Both Unix backends signal the process
   group (the cgroup backend does so in addition to the cgroup). child-tree
-  stops signalling a group once it has seen it empty, but if every member
+  stops signalling a group once it has seen it empty or holding only zombies
+  (`TreeState::Unreaped`), but if every member
   exits and the group ID is reused between two checks, a signal could reach
   unrelated processes. Not signalling another program's processes is outside
   the guarantee of either Unix backend.
@@ -161,12 +190,14 @@ Everything a caller can change is passed in code. This is the full list.
 
 | Setting | Where | Default | OS | Effect |
 | --- | --- | --- | --- | --- |
-| `Options::windows_creation_flags(flags)` | `spawn_with`, `spawn_tokio_with` | none | Windows (ignored elsewhere) | Creation flags added to child-tree's own (suspended start, new process group). Flags set on the `Command` itself are replaced. |
+| `Options::windows_creation_flags(flags)` | `spawn_with`, `tokio::spawn_with` | none | Windows (ignored elsewhere) | Creation flags added to child-tree's own (suspended start, new process group). Flags set on the `Command` itself are replaced. |
 | `Options::cgroup(linux::CgroupPolicy::Auto)` | same | yes | Linux (ignored elsewhere) | Use a cgroup when your cgroup or an ancestor is marked delegated, else the process group. |
 | `linux::CgroupPolicy::Off` | same | | Linux | Always use the process group. |
 | `linux::CgroupPolicy::Delegated(path)` | same | | Linux | Use a cgroup below your own cgroup; `path` is the delegated cgroup (your own or an ancestor) that carries no mark. A wrong path makes `spawn` fail instead of falling back. |
-| `grace` of `Tree::stop`, `Tree::stop_async` | each call | none | all | How long to wait after the polite request before killing. A value too long to add to the clock, such as `Duration::MAX`, waits without a limit. |
-| feature `tokio` | `Cargo.toml` | off | all | Adds `spawn_tokio`, `spawn_tokio_with`, `stop_async`, `close_async` and `is_empty_tokio`. |
+| `Options::drain_limit(limit)` | same | 5 s | all | How long `stop` and `close` wait for a killed tree to settle before returning a timeout error. `Duration::MAX` waits without a limit. |
+| `grace` of `Tree::stop` | each call | none | all | How long to wait after the polite request before killing. A value too long to add to the clock, such as `Duration::MAX`, waits without a limit. |
+| `limit` of `Tree::wait_empty`, `Tree::wait_timeout` | each call | none | all | How long to wait; nothing is killed when it runs out. `Duration::MAX` waits without a limit. |
+| feature `tokio` | `Cargo.toml` | off | all | Adds the `child_tree::tokio` module: `spawn`, `spawn_with` and a `Tree` with the same methods for `tokio::process`. |
 | `linux::enable_subreaper()` | once per process | off | Linux 5.4+ | Orphaned members become your children so the tree can reap them. Process-wide and permanent. |
 | `linux::sweep_stale_cgroups()` | at startup | not run | Linux | Removes cgroups left by an owner that crashed. |
 
@@ -174,10 +205,15 @@ How to choose the cgroup policy: keep `Auto` unless you need a guarantee.
 Use `Delegated(path)` when your program must not run unheld by a cgroup, and
 `Off` when you want the same behaviour as macOS. See [Linux setup](#linux-setup).
 
-Stopping: `kill` kills every process at once and returns without waiting.
-`stop` sends the polite request, waits up to `grace`, then kills, and reports
-what happened in `Stopped`. `close` kills and waits for the tree to empty, then
-releases it. Dropping a `Tree` kills it without waiting.
+Stopping: `request_stop` sends the polite request and returns. `kill` kills
+every process at once and returns without waiting. `wait_empty` waits up to a
+limit for the tree to settle and reports a `TreeState`; `wait_timeout` waits
+up to a limit for the child alone. Neither kills anything when its limit runs
+out. `stop` is `request_stop`, `wait_empty` up to `grace`, then `kill` and
+`wait_empty` up to the drain limit, and reports what happened in `Stopped`.
+`close` kills and waits for the tree to settle, then releases it. `detach`
+releases the tree and leaves what is left running, as dropping a std `Child`
+does. Dropping a `Tree` kills it without waiting. `Tree` is `Send` and `Sync`.
 
 What you got: `Tree::containment()` reports the `backend` in use, which
 `escapes` are still stopped, whether descendants stop when the owner crashes,
@@ -193,8 +229,9 @@ them in.
 Fixed values, which cannot be changed:
 
 - Polling while waiting starts at 50 µs and doubles up to 10 ms.
-- `close` and the kill after `stop` wait at most 5 seconds for the tree to
-  empty, then return a timeout error.
+- While only live members are left in a process group, the check for a group
+  of zombies runs at most once per backoff step, from 1 ms up to 100 ms, since
+  on Linux it reads every process.
 - After moving the child into a cgroup, stray group members are moved in up
   to 8 rounds.
 - Tree cgroups are named `child-tree-<pid>-<start>-<n>`.
@@ -242,18 +279,37 @@ an A/A run; see the record.
 | --- | --- |
 | `child-tree` | the cross-platform tree; start here |
 | [`child-tree-windows`](crates/child-tree-windows) | the Windows Job Object underneath, for callers that need the Job itself |
-| [`child-tree-macos`](crates/child-tree-macos) | read-only macOS process observations (group members, start time, zombie state); a separate building block that `child-tree` itself does not use |
+| [`child-tree-macos`](crates/child-tree-macos) | read-only macOS process observations (group members, start time, zombie state); `child-tree` uses it on macOS to count members and to tell a group of zombies |
 
 `child-tree` itself has no `unsafe` code. The two OS crates keep `unsafe` in a
-few small functions, each a single block around one system call.
+few small functions, each a single block around one system call:
+child-tree-windows in six and in the declaration of `NtGetNextThread`,
+child-tree-macos in three. [`tests/unsafe_scope.rs`](tests/unsafe_scope.rs)
+reads the sources and fails on any other `unsafe`.
+
+## Not included
+
+Some features differ too much between the OSes to offer under one name, or
+belong to the program rather than a library:
+
+- **Resource usage.** A Job counts the whole tree, Unix `wait4` counts the
+  child and the children it reaped, and a cgroup counts its members.
+- **Signal handlers.** Installing one is a process-wide choice; call `stop`
+  from your own handler, for example `tokio::signal::ctrl_c`.
+- **The terminal's foreground.** The child leads a new process group, so on
+  Unix it is not in the terminal's foreground; an interactive child that
+  reads the terminal stops with `SIGTTIN`.
+- **Entering the cgroup before `exec`.** std offers no safe way; the
+  [spawn race](#the-spawn-race) is reported instead.
 
 ## Contributing
 
 Bug reports and ideas are welcome as
 [issues](https://github.com/fujimogn/child-tree/issues). Include the OS and
 version, the Rust version, what `Tree::containment()` reported, and a small
-program that shows the problem. The source is developed in another repository
-and published here, so pull requests are read but may be applied by hand.
+program that shows the problem. Pull requests are welcome; CI runs the tests
+and clippy on Linux x86_64 and arm64, macOS and Windows, and the cgroup
+scenarios inside a delegated cgroup.
 
 ## Security
 

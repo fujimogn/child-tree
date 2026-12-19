@@ -176,7 +176,7 @@ fn stop_with_an_unbounded_grace_waits_for_the_tree() {
 /// The tokio entry also takes `Duration::MAX` as an unbounded grace.
 #[cfg(feature = "tokio")]
 #[tokio::test(flavor = "current_thread")]
-async fn stop_async_with_an_unbounded_grace_waits_for_the_tree() {
+async fn tokio_stop_with_an_unbounded_grace_waits_for_the_tree() {
     let mut command = tokio::process::Command::from(fixture("until_stdin_closes"));
     command.stdin(Stdio::piped());
     let (mut child, mut tree) = child_tree::tokio::spawn(&mut command).unwrap();

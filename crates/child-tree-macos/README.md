@@ -2,7 +2,8 @@
 
 Read-only macOS process observations behind safe functions, each one system
 call. It ships with [child-tree](https://github.com/fujimogn/child-tree) but
-does not depend on it; child-tree itself uses process groups on macOS.
+does not depend on it. child-tree uses it on macOS to count the members of a
+tree and to tell a group left with only zombies.
 
 - `group_members` lists the members of a process group.
 - `pid_info` reads one process's group, start time and zombie state; the start

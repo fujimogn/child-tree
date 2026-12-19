@@ -4,7 +4,10 @@
 //! standard [`Child`] together with the tree. The caller keeps the `Child`:
 //! its pipes, `try_wait`, and `wait` work as usual. The tree stops the child
 //! and its descendants: [`Tree::kill`] at once, [`Tree::stop`] after a grace
-//! period.
+//! period, in steps with [`Tree::request_stop`] and [`Tree::wait_empty`], or
+//! after the child alone has exited ([`Tree::wait_timeout`]). [`Tree::detach`]
+//! lets them run on, as dropping a std `Child` does. With the `tokio` feature,
+//! `child_tree::tokio` offers the same for `tokio::process`.
 //!
 //! What a tree can guarantee depends on the OS and is reported at run time by
 //! [`Tree::containment`]:
@@ -19,9 +22,9 @@
 //! reaches only the owner, which then stops the tree. Because a new process
 //! group is always created, the child does not receive the console's Ctrl+C.
 //!
-//! Every setting is passed in code: [`Options`] (Windows creation flags and
-//! [`linux::CgroupPolicy`]), the `grace` of [`Tree::stop`], and the `tokio`
-//! feature. child-tree reads no environment variables and no configuration
+//! Every setting is passed in code: [`Options`] (Windows creation flags,
+//! [`linux::CgroupPolicy`] and the drain limit), the `grace` of
+//! [`Tree::stop`], the limits of the waits, and the `tokio` feature. child-tree reads no environment variables and no configuration
 //! files. The README's section "Configure it in code, not the environment" lists every setting, its
 //! default, and the values that are fixed.
 

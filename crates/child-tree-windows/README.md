@@ -9,6 +9,8 @@ own.
   when its handle closes, including when the owner dies.
 - Spawn the child with `SPAWN_FLAGS` (suspended), then `Job::adopt` puts it in
   the job and resumes it, so no descendant can start outside the job.
+- `Job::set_kill_on_close(false)` lets the processes outlive the job's
+  handle, so that dropping the job leaves them running.
 - `Job::terminate`, `Job::counts` and `Job::contains` stop and inspect the
   job; with the `tokio` feature, `adopt_tokio_child` and
   `contains_tokio_child` take a `tokio::process::Child`.
