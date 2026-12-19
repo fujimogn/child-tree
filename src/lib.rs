@@ -489,7 +489,7 @@ impl Tree {
             let left = deadline.get().map_or(Duration::MAX, |deadline| {
                 deadline.saturating_duration_since(Instant::now())
             });
-            if !self.inner.wait_leader(left) {
+            if !self.inner.wait_leader(child, left) {
                 thread::sleep(wait);
             }
         }
@@ -562,7 +562,7 @@ impl Tree {
         if child.try_wait()?.is_none() {
             // Start the clock before waiting, so the wait counts toward it.
             deadline.get();
-            self.inner.wait_leader(self.drain_limit.get());
+            self.inner.wait_leader(child, self.drain_limit.get());
         }
         if self.settle(child, deadline)? == TreeState::Running {
             return Err(drain_timeout());

@@ -573,7 +573,11 @@ impl Tree {
     /// Wait up to `limit` for the leader to exit, waking as soon as it does.
     /// The caller has checked that the leader is not reaped yet. Returns
     /// false at once where the leader cannot be watched.
-    pub(crate) fn wait_leader(&self, limit: std::time::Duration) -> bool {
+    pub(crate) fn wait_leader(
+        &self,
+        _leader: &std::process::Child,
+        limit: std::time::Duration,
+    ) -> bool {
         #[cfg(target_os = "linux")]
         {
             use rustix::{

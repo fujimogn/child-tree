@@ -382,3 +382,19 @@ fn spawn_flags_leave_the_process_group_to_the_caller() {
     assert_eq!(SPAWN_FLAGS, CREATE_SUSPENDED);
     assert_eq!(NEW_PROCESS_GROUP, CREATE_NEW_PROCESS_GROUP);
 }
+
+/// `wait_exit` returns `false` at its limit and `true` once the process
+/// exits, without reaping it.
+#[test]
+fn wait_exit_waits_with_a_limit() {
+    let job = Job::new_kill_on_close().unwrap();
+    let mut child = spawn_owned(&job, "sleeper");
+    assert!(!child_tree_windows::wait_exit(&child, Duration::from_millis(100)).unwrap());
+    assert!(child.try_wait().unwrap().is_none());
+    job.terminate(EXIT_CODE).unwrap();
+    let started = Instant::now();
+    assert!(child_tree_windows::wait_exit(&child, LIMIT).unwrap());
+    assert!(started.elapsed() < LIMIT);
+    assert!(child_tree_windows::wait_exit(&child, Duration::ZERO).unwrap());
+    assert_eq!(child.wait().unwrap().code(), Some(EXIT_CODE as i32));
+}

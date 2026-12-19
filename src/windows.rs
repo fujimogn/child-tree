@@ -29,9 +29,10 @@ pub(crate) struct Tree {
 }
 
 impl Tree {
-    /// The backoff is short enough on Windows; nothing to watch.
-    pub(crate) fn wait_leader(&self, _limit: std::time::Duration) -> bool {
-        false
+    /// Wait up to `limit` for the leader to exit, waking as soon as it does.
+    /// The caller has checked that the leader is not reaped yet.
+    pub(crate) fn wait_leader(&self, leader: &Child, limit: std::time::Duration) -> bool {
+        child_tree_windows::wait_exit(leader, limit).is_ok()
     }
 }
 

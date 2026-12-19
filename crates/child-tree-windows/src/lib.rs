@@ -12,10 +12,11 @@ use std::{
     io, mem,
     os::windows::io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle, RawHandle},
     ptr,
+    time::Duration,
 };
 
 use windows_sys::Win32::{
-    Foundation::{HANDLE, NTSTATUS, STATUS_NO_MORE_ENTRIES},
+    Foundation::{HANDLE, NTSTATUS, STATUS_NO_MORE_ENTRIES, WAIT_OBJECT_0, WAIT_TIMEOUT},
     System::{
         JobObjects::{
             AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob,
@@ -25,7 +26,8 @@ use windows_sys::Win32::{
             TerminateJobObject,
         },
         Threading::{
-            CREATE_NEW_PROCESS_GROUP, CREATE_SUSPENDED, ResumeThread, THREAD_SUSPEND_RESUME,
+            CREATE_NEW_PROCESS_GROUP, CREATE_SUSPENDED, INFINITE, ResumeThread,
+            THREAD_SUSPEND_RESUME, WaitForSingleObject,
         },
     },
 };
@@ -337,5 +339,31 @@ impl Job {
             return Err(io::Error::last_os_error());
         }
         Ok(result != 0)
+    }
+}
+
+/// Wait up to `limit` for the process behind `process` to exit, without
+/// reaping it. Returns `true` once it has exited, or if it already has, and
+/// `false` when `limit` runs out first. The limit is rounded up to whole
+/// milliseconds; a limit of about 49 days or more waits without one.
+pub fn wait_exit(process: &impl AsHandle, limit: Duration) -> io::Result<bool> {
+    wait_raw(process.as_handle().as_raw_handle(), limit)
+}
+
+/// `process` must stay open for the whole call, as for `adopt_raw`.
+#[allow(unsafe_code)]
+fn wait_raw(process: RawHandle, limit: Duration) -> io::Result<bool> {
+    let millis = limit
+        .as_nanos()
+        .div_ceil(1_000_000)
+        .try_into()
+        .unwrap_or(INFINITE)
+        .min(INFINITE);
+    // SAFETY: `process` is borrowed from a live handle for the whole call and
+    // is only waited on.
+    match unsafe { WaitForSingleObject(process, millis) } {
+        WAIT_OBJECT_0 => Ok(true),
+        WAIT_TIMEOUT => Ok(false),
+        _ => Err(io::Error::last_os_error()),
     }
 }
