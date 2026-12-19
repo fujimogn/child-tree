@@ -554,9 +554,8 @@ fn populated(path: &Path) -> io::Result<bool> {
 fn remove(path: &Path) -> io::Result<bool> {
     // Most trees have no cgroups of their own below them: try the cgroup
     // alone first, and remove its children only when it is busy.
-    match try_remove(path)? {
-        Some(removed) => return Ok(removed),
-        None => {}
+    if let Some(removed) = try_remove(path)? {
+        return Ok(removed);
     }
     // A member may have created its own cgroups: children first.
     if let Ok(entries) = fs::read_dir(path) {
