@@ -609,3 +609,24 @@ async fn tokio_wait_timeout_returns_none_at_the_limit() {
     assert_eq!(tree.state(&mut child).unwrap(), TreeState::Running);
     tree.close(&mut child).await.unwrap();
 }
+
+/// The tokio `wait_timeout`, like the std one, leaves the child's stdin
+/// open: the child that exits once stdin closes is still running after it.
+#[cfg(feature = "tokio")]
+#[tokio::test(flavor = "current_thread")]
+async fn tokio_wait_timeout_leaves_stdin_open() {
+    let mut command = tokio::process::Command::from(fixture("until_stdin_closes"));
+    command.stdin(Stdio::piped());
+    let (mut child, mut tree) = child_tree::tokio::spawn(&mut command).unwrap();
+    assert_eq!(
+        tree.wait_timeout(&mut child, Duration::from_millis(300))
+            .await
+            .unwrap(),
+        None
+    );
+    assert!(child.stdin.is_some(), "stdin was taken");
+    drop(child.stdin.take());
+    let status = tree.wait_timeout(&mut child, LIMIT).await.unwrap();
+    assert!(status.is_some_and(|status| status.success()));
+    tree.close(&mut child).await.unwrap();
+}
