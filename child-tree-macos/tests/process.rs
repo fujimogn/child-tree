@@ -8,7 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use proctree_macos::{GroupMembers, SigchldDisposition, group_members, pid_info, read_sigchld};
+use child_tree_macos::{GroupMembers, SigchldDisposition, group_members, pid_info, read_sigchld};
 
 struct GroupChild(Child);
 
@@ -127,7 +127,7 @@ fn pid_info_preserves_identity_through_unreaped_exit() {
 
 #[test]
 fn sigchld_lookup_preserves_the_disposition() {
-    const FIXTURE: &str = "PROCTREE_MACOS_IGNORED_SIGCHLD";
+    const FIXTURE: &str = "CHILD_TREE_MACOS_IGNORED_SIGCHLD";
     if std::env::var_os(FIXTURE).is_some() {
         assert_eq!(read_sigchld().unwrap(), SigchldDisposition::Ignored);
         assert_eq!(read_sigchld().unwrap(), SigchldDisposition::Ignored);

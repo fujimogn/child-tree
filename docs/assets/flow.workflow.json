@@ -2,7 +2,7 @@
   "schema_version": 1,
   "diagram_type": "workflow",
   "meta": {
-    "title": "proctree",
+    "title": "child-tree",
     "subtitle": "spawn, hold, run, stop",
     "output": "flow.html",
     "quality_profile": "showcase"

@@ -20,12 +20,9 @@ use std::{
 };
 
 use windows_sys::Win32::{
-    Foundation::INVALID_HANDLE_VALUE,
+    Foundation::{HANDLE, NTSTATUS, STATUS_NO_MORE_ENTRIES},
     Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle},
     System::{
-        Diagnostics::ToolHelp::{
-            CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
-        },
         JobObjects::{
             AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob,
             JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
@@ -34,11 +31,33 @@ use windows_sys::Win32::{
             TerminateJobObject,
         },
         Threading::{
-            CREATE_NEW_PROCESS_GROUP, CREATE_SUSPENDED, GetProcessId, OpenThread, ResumeThread,
-            THREAD_SUSPEND_RESUME,
+            CREATE_NEW_PROCESS_GROUP, CREATE_SUSPENDED, ResumeThread, THREAD_SUSPEND_RESUME,
         },
     },
 };
+
+// `NtGetNextThread` walks the threads of one process. windows-sys 0.61.2
+// declares it neither under Win32 nor under Wdk, so it is declared here, next
+// to its only caller `adopt_raw` (ADR-0019). `raw-dylib` links ntdll without an
+// import library. Verified on MSVC; the GNU targets need `dlltool` for
+// `raw-dylib` and are not verified. On 32-bit x86 the name is imported
+// undecorated, as ntdll exports it; that target is not verified either.
+#[allow(unsafe_code)]
+#[cfg_attr(
+    target_arch = "x86",
+    link(name = "ntdll", kind = "raw-dylib", import_name_type = "undecorated")
+)]
+#[cfg_attr(not(target_arch = "x86"), link(name = "ntdll", kind = "raw-dylib"))]
+unsafe extern "system" {
+    fn NtGetNextThread(
+        process: HANDLE,
+        thread: HANDLE,
+        desired_access: u32,
+        handle_attributes: u32,
+        flags: u32,
+        new_thread: *mut HANDLE,
+    ) -> NTSTATUS;
+}
 
 /// Creation flags for a child that [`Job::adopt`] will own: start
 /// suspended, so that the child cannot create a descendant before it belongs
@@ -55,12 +74,6 @@ pub const SPAWN_FLAGS: u32 = CREATE_SUSPENDED;
 /// the group. A caller that adds it stops the child itself, for example by
 /// a protocol message, then [`Job::terminate`].
 pub const NEW_PROCESS_GROUP: u32 = CREATE_NEW_PROCESS_GROUP;
-
-const THREADENTRY32_SIZE: u32 = {
-    let size = mem::size_of::<THREADENTRY32>();
-    assert!(size <= u32::MAX as usize);
-    size as u32
-};
 
 /// An unnamed, non-inheritable job that terminates its processes on close.
 #[derive(Debug)]
@@ -171,8 +184,10 @@ impl Job {
     /// example because an enclosing job forbids nesting, is reported as
     /// [`AdoptError::Assign`]; adoption never continues outside the job.
     ///
-    /// The primary thread is found from a snapshot of every thread in the
-    /// system, so the cost grows with the system's thread count.
+    /// The threads are walked within the child process only, so the cost
+    /// does not depend on how many threads the rest of the system runs.
+    /// Walking them needs `PROCESS_QUERY_INFORMATION` on the process handle,
+    /// which the handles of std and tokio children have.
     pub fn adopt(&self, child: &impl AsHandle) -> Result<(), AdoptError> {
         self.adopt_raw(child.as_handle().as_raw_handle())
     }
@@ -192,43 +207,45 @@ impl Job {
     #[allow(unsafe_code)]
     fn adopt_raw(&self, process: RawHandle) -> Result<(), AdoptError> {
         // SAFETY: the callers borrow `process` from a child that cannot be
-        // reaped during the call, so it is a live process handle throughout. The snapshot and thread handles are owned once and
-        // closed on drop. `entry.dwSize` is set as the API requires.
+        // reaped during the call, so it is a live process handle throughout.
+        // Each thread handle `NtGetNextThread` returns on success is new and
+        // owned exactly once, and is closed on drop; the handle passed as the
+        // cursor stays open until the next call returns.
         unsafe {
             if AssignProcessToJobObject(self.handle.as_raw_handle(), process) == 0 {
                 return Err(AdoptError::Assign(io::Error::last_os_error()));
             }
-            let pid = GetProcessId(process);
-            if pid == 0 {
-                return Err(AdoptError::Resume(io::Error::last_os_error()));
-            }
-            let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
-            if snapshot == INVALID_HANDLE_VALUE {
-                return Err(AdoptError::Resume(io::Error::last_os_error()));
-            }
-            let snapshot = OwnedHandle::from_raw_handle(snapshot);
-            let mut entry = THREADENTRY32 {
-                dwSize: THREADENTRY32_SIZE,
-                ..THREADENTRY32::default()
-            };
+            // Walk every thread of the child: keep the first, count the rest.
+            let mut first: Option<OwnedHandle> = None;
+            let mut cursor: Option<OwnedHandle> = None;
             let mut threads = 0_usize;
-            let mut primary = 0_u32;
-            let mut more = Thread32First(snapshot.as_raw_handle(), &raw mut entry) != 0;
-            while more {
-                if entry.th32OwnerProcessID == pid {
-                    threads += 1;
-                    primary = entry.th32ThreadID;
+            loop {
+                let from = cursor
+                    .as_ref()
+                    .or(first.as_ref())
+                    .map_or(ptr::null_mut(), AsRawHandle::as_raw_handle);
+                let mut next: HANDLE = ptr::null_mut();
+                let status =
+                    NtGetNextThread(process, from, THREAD_SUSPEND_RESUME, 0, 0, &raw mut next);
+                if status == STATUS_NO_MORE_ENTRIES {
+                    break;
                 }
-                more = Thread32Next(snapshot.as_raw_handle(), &raw mut entry) != 0;
+                if status < 0 {
+                    return Err(AdoptError::Resume(io::Error::other(format!(
+                        "NtGetNextThread failed with NTSTATUS {status:#010x}"
+                    ))));
+                }
+                let next = OwnedHandle::from_raw_handle(next);
+                threads += 1;
+                if first.is_none() {
+                    first = Some(next);
+                } else {
+                    cursor = Some(next);
+                }
             }
-            if threads != 1 {
+            let (1, Some(thread)) = (threads, first) else {
                 return Err(AdoptError::ThreadCount(threads));
-            }
-            let thread = OpenThread(THREAD_SUSPEND_RESUME, 0, primary);
-            if thread.is_null() {
-                return Err(AdoptError::Resume(io::Error::last_os_error()));
-            }
-            let thread = OwnedHandle::from_raw_handle(thread);
+            };
             let previous = ResumeThread(thread.as_raw_handle());
             if previous == u32::MAX {
                 return Err(AdoptError::Resume(io::Error::last_os_error()));

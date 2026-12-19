@@ -1,0 +1,15 @@
+# child-tree-macos
+
+Read-only macOS process observations behind safe functions, each one system
+call. It ships with [child-tree](https://github.com/fujimogn/child-tree) but
+does not depend on it; child-tree itself uses process groups on macOS.
+
+- `group_members` lists the members of a process group.
+- `pid_info` reads one process's group, start time and zombie state; the start
+  time tells a reused PID apart.
+- `read_sigchld` reports how this process handles `SIGCHLD`.
+
+The crate builds to nothing on other OSes. `unsafe` is limited to the system
+calls behind these functions.
+
+Rust 1.88 or later. Licensed under either of MIT or Apache-2.0, at your option.

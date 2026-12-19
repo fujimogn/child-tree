@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="720" height="348" viewBox="0 0 720 348" role="img" aria-labelledby="title description">
+<title id="title">Spawn and close, 537 processes</title>
+<desc id="description">200 runs of true in a delegated cgroup</desc>
+<rect x="1" y="1" width="718" height="346" rx="19" fill="#0f172a" stroke="#475569" stroke-width="2"/>
+<g font-family="'Hiragino Sans', 'Yu Gothic UI', 'Meiryo', 'Noto Sans CJK JP', 'Noto Sans JP', system-ui, sans-serif" fill="#f1f5f9">
+<text x="32" y="47" font-size="24" font-weight="700">Spawn and close, 537 processes</text>
+<text x="32" y="74" font-size="16" fill="#cbd5e1">200 runs of true in a delegated cgroup</text>
+<text x="32" y="111" font-size="16" font-weight="600">Instructions, user and kernel · lower is better</text>
+<text x="32" y="151" font-size="16" font-weight="600">Before</text>
+<text x="688" y="151" text-anchor="end" font-size="18" font-weight="700">3164345977 instructions</text>
+<rect x="32" y="161" width="656" height="14" rx="7" fill="#1e293b"/>
+<rect x="32" y="161" width="656.00" height="14" rx="7" fill="#a2abb9"/>
+<text x="32" y="211" font-size="16" font-weight="600">After</text>
+<text x="688" y="211" text-anchor="end" font-size="18" font-weight="700">110989906 instructions</text>
+<rect x="32" y="221" width="656" height="14" rx="7" fill="#1e293b"/>
+<rect x="32" y="221" width="23.01" height="14" rx="7" fill="#67a5c6"/>
+<path d="M32 264H688" stroke="#475569"/>
+<text x="32" y="297" font-size="22" font-weight="700" fill="#6a9bb5">Instructions, user and kernel −96.49%</text>
+<text x="32" y="325" font-size="15" fill="#cbd5e1">A/A absolute difference 48299073 instructions</text>
+</g>
+</svg>

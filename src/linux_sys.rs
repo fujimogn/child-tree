@@ -30,9 +30,12 @@ pub(crate) static SUBREAPER: AtomicBool = AtomicBool::new(false);
 static PENDING: Mutex<Vec<Pending>> = Mutex::new(Vec::new());
 static SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
-const PREFIX: &str = "proctree-";
+const PREFIX: &str = "child-tree-";
+/// The prefix used while the crate was published as proctree (0.1.0), so that
+/// `sweep_stale_cgroups` still removes cgroups left by an owner on that version.
+const LEGACY_PREFIX: &str = "proctree-";
 
-/// The fields of `/proc/<pid>/stat` that proctree reads.
+/// The fields of `/proc/<pid>/stat` that child-tree reads.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Stat {
     pub(crate) state: u8,
@@ -41,8 +44,40 @@ pub(crate) struct Stat {
     pub(crate) start: u64,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// `stat` calls on this thread, for tests that bound a scan.
+    pub(crate) static STAT_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub(crate) fn stat(pid: i32) -> Option<Stat> {
-    let text = fs::read(format!("/proc/{pid}/stat")).ok()?;
+    StatReader::default().read(pid)
+}
+
+/// Reads `/proc/<pid>/stat` for many PIDs with one path and one buffer.
+#[derive(Default)]
+pub(crate) struct StatReader {
+    path: String,
+    text: Vec<u8>,
+}
+
+impl StatReader {
+    pub(crate) fn read(&mut self, pid: i32) -> Option<Stat> {
+        use std::{fmt::Write as _, io::Read as _};
+        #[cfg(test)]
+        STAT_READS.with(|reads| reads.set(reads.get() + 1));
+        self.path.clear();
+        let _ = write!(self.path, "/proc/{pid}/stat");
+        self.text.clear();
+        fs::File::open(&self.path)
+            .ok()?
+            .read_to_end(&mut self.text)
+            .ok()?;
+        parse_stat(&self.text)
+    }
+}
+
+fn parse_stat(text: &[u8]) -> Option<Stat> {
     // The command name may hold spaces and parentheses; it ends at the last
     // ") ".
     let at = text.windows(2).rposition(|pair| pair == b") ")?;
@@ -64,14 +99,17 @@ pub(crate) fn stat(pid: i32) -> Option<Stat> {
     })
 }
 
-/// Every PID whose process group is `pgrp`, zombies included.
-pub(crate) fn group_members(pgrp: i32) -> Vec<i32> {
+/// Every process whose process group is `pgrp`, zombies included, with what
+/// its `stat` showed.
+pub(crate) fn group_members(pgrp: i32) -> Vec<(i32, Stat)> {
     let Ok(entries) = fs::read_dir("/proc") else {
         return Vec::new();
     };
+    let mut reader = StatReader::default();
     entries
         .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse::<i32>().ok())
-        .filter(|&pid| stat(pid).is_some_and(|stat| stat.pgrp == pgrp))
+        .filter_map(|pid| Some((pid, reader.read(pid)?)))
+        .filter(|(_, stat)| stat.pgrp == pgrp)
         .collect()
 }
 
@@ -150,7 +188,41 @@ fn delegated(directory: &Path) -> bool {
 
 /// This process's start time, part of every cgroup name it creates.
 fn self_start() -> u64 {
-    stat(getpid().as_raw_nonzero().get()).map_or(0, |stat| stat.start)
+    static START: StartCache = StartCache::new();
+    start_for(&START, getpid().as_raw_nonzero().get())
+}
+
+/// A remembered start time and the PID it belongs to, without a lock: a
+/// child forked without exec while another thread held a lock would inherit
+/// it held and stop for good.
+struct StartCache {
+    /// The PID, 0 while nothing is remembered. Written after `start`.
+    pid: AtomicU64,
+    start: AtomicU64,
+}
+
+impl StartCache {
+    const fn new() -> Self {
+        Self {
+            pid: AtomicU64::new(0),
+            start: AtomicU64::new(0),
+        }
+    }
+}
+
+/// The start time of `pid`, remembered in `cache`. A child forked without
+/// exec inherits the cache; its PID differs, so it reads its own. Threads
+/// that race all read and store the same value for the same PID, so reading
+/// again any number of times gives the same result.
+fn start_for(cache: &StartCache, pid: i32) -> u64 {
+    let key = u64::from(pid.unsigned_abs());
+    if cache.pid.load(Ordering::Acquire) == key {
+        return cache.start.load(Ordering::Relaxed);
+    }
+    let start = stat(pid).map_or(0, |stat| stat.start);
+    cache.start.store(start, Ordering::Release);
+    cache.pid.store(key, Ordering::Release);
+    start
 }
 
 /// Decide where a new tree's cgroup goes. `Ok(Err(reason))` falls back to the
@@ -246,7 +318,7 @@ impl Cgroup {
             return Ok(());
         };
         for _ in 0..ADOPT_ROUNDS {
-            let strays: Vec<(i32, u64)> = descendants(leader)
+            let strays: Vec<(i32, u64)> = descendants(leader, &self.candidates())
                 .into_iter()
                 .filter(|&(pid, _)| Pid::from_raw(pid).is_some_and(|pid| !self.holds(pid)))
                 .collect();
@@ -280,6 +352,31 @@ impl Cgroup {
 
     pub(crate) fn populated(&self) -> io::Result<bool> {
         populated(&self.path)
+    }
+
+    /// The processes that can belong to the tree: those in this process's
+    /// cgroup, where a child forked before the move stays, and those in the
+    /// tree's cgroups. A process that moved itself to another cgroup is not
+    /// among them; that is part of the spawn race `AllExceptSpawnRace` names.
+    fn candidates(&self) -> Vec<i32> {
+        let mut pids = Vec::new();
+        if let Ok(own) = own() {
+            read_procs(&own.path, &mut pids);
+        }
+        collect_members(&self.path, &mut pids);
+        pids
+    }
+
+    /// Members of process group `pgrp` still in this process's cgroup, which
+    /// the tree's cgroup does not hold.
+    pub(crate) fn group_members_outside(&self, pgrp: i32) -> Vec<i32> {
+        let mut pids = Vec::new();
+        if let Ok(own) = own() {
+            read_procs(&own.path, &mut pids);
+        }
+        let mut reader = StatReader::default();
+        pids.retain(|&pid| reader.read(pid).is_some_and(|stat| stat.pgrp == pgrp));
+        pids
     }
 
     pub(crate) fn members(&self) -> Vec<i32> {
@@ -336,16 +433,15 @@ impl Cgroup {
 const ADOPT_ROUNDS: usize = 8;
 
 /// The members of `root`'s process group and their descendants by parent
-/// PID, `root` excluded. `root` leads the group.
+/// PID among `candidates`, `root` excluded. `root` leads the group.
 /// Each PID comes with its start time, to recognise it later.
-fn descendants(root: i32) -> Vec<(i32, u64)> {
-    let Ok(entries) = fs::read_dir("/proc") else {
-        return Vec::new();
-    };
-    let table: Vec<(i32, i32, u64)> = entries
-        .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse::<i32>().ok())
+fn descendants(root: i32, candidates: &[i32]) -> Vec<(i32, u64)> {
+    let mut reader = StatReader::default();
+    let table: Vec<(i32, i32, u64)> = candidates
+        .iter()
+        .copied()
         .filter_map(|pid| {
-            let stat = stat(pid)?;
+            let stat = reader.read(pid)?;
             // A group member is treated as a child of the root.
             let parent = if stat.pgrp == root && pid != root {
                 root
@@ -396,10 +492,15 @@ fn remove(path: &Path) -> io::Result<bool> {
     }
 }
 
-fn collect_members(path: &Path, members: &mut Vec<i32>) {
+/// The processes directly in the cgroup at `path`.
+fn read_procs(path: &Path, members: &mut Vec<i32>) {
     if let Ok(procs) = fs::read_to_string(path.join("cgroup.procs")) {
         members.extend(procs.lines().filter_map(|line| line.parse::<i32>().ok()));
     }
+}
+
+fn collect_members(path: &Path, members: &mut Vec<i32>) {
+    read_procs(path, members);
     if let Ok(entries) = fs::read_dir(path) {
         for entry in entries.flatten() {
             if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
@@ -423,11 +524,12 @@ impl Ledger {
 
     /// Add members not yet recorded. `leader` is reaped by the caller.
     pub(crate) fn record(&mut self, members: impl IntoIterator<Item = i32>, leader: i32) {
+        let mut reader = StatReader::default();
         for pid in members {
             if pid == leader || self.entries.iter().any(|&(known, _)| known == pid) {
                 continue;
             }
-            if let Some(stat) = stat(pid) {
+            if let Some(stat) = reader.read(pid) {
                 self.entries.push((pid, stat.start));
             }
         }
@@ -567,12 +669,90 @@ pub(crate) fn sweep_stale_cgroups() -> io::Result<usize> {
     Ok(stale)
 }
 
-/// `proctree-<pid>-<start>-<sequence>`.
+/// `child-tree-<pid>-<start>-<sequence>`.
 fn parse_name(name: &OsStr) -> Option<(i32, u64)> {
     let name = std::str::from_utf8(name.as_bytes()).ok()?;
-    let mut parts = name.strip_prefix(PREFIX)?.split('-');
+    let rest = name
+        .strip_prefix(PREFIX)
+        .or_else(|| name.strip_prefix(LEGACY_PREFIX))?;
+    let mut parts = rest.split('-');
     let pid = parts.next()?.parse().ok()?;
     let start = parts.next()?.parse().ok()?;
     parts.next()?.parse::<u64>().ok()?;
     parts.next().is_none().then_some((pid, start))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{ffi::OsStr, fs, process::Command};
+
+    use super::{STAT_READS, decide, parse_name, start_for, stat};
+    use crate::linux::CgroupPolicy;
+
+    /// A process forked without exec after its parent spawned a tree reads
+    /// its own start time, so the cgroups it names are not taken for a dead
+    /// owner's.
+    #[test]
+    fn a_forked_process_reads_its_own_start_time() {
+        // Start times are in clock ticks, so the parent's real one may equal
+        // the other process's; a start no process has stands in for it.
+        let parent = i32::try_from(std::process::id()).unwrap();
+        let cache = super::StartCache::new();
+        cache
+            .start
+            .store(u64::MAX, std::sync::atomic::Ordering::Relaxed);
+        cache.pid.store(
+            u64::from(parent.unsigned_abs()),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        let mut other = Command::new("sleep").arg("5").spawn().unwrap();
+        let pid = i32::try_from(other.id()).unwrap();
+        let expected = stat(pid).unwrap().start;
+        let read = start_for(&cache, pid);
+        other.kill().unwrap();
+        other.wait().unwrap();
+        assert_eq!(read, expected);
+    }
+
+    /// Moving a child into its cgroup looks only at the processes that can
+    /// belong to the tree, not at every process on the machine.
+    #[test]
+    #[ignore = "needs a delegated cgroup: CHILD_TREE_TEST_CGROUP=1 cargo test -- --include-ignored"]
+    fn adopting_reads_only_the_cgroups_processes() {
+        assert!(
+            std::env::var_os("CHILD_TREE_TEST_CGROUP").is_some(),
+            "set CHILD_TREE_TEST_CGROUP=1 and run inside a delegated cgroup"
+        );
+        let Ok(Ok(cgroup)) = decide(&CgroupPolicy::Auto) else {
+            panic!("no delegated cgroup");
+        };
+        let mut child = Command::new("sleep").arg("5").spawn().unwrap();
+        let machine = fs::read_dir("/proc")
+            .unwrap()
+            .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse::<i32>().ok())
+            .count();
+        STAT_READS.with(|reads| reads.set(0));
+        cgroup.add(child.id()).unwrap();
+        let reads = STAT_READS.with(std::cell::Cell::get);
+        cgroup.kill().unwrap();
+        child.wait().unwrap();
+        let _ = cgroup.remove();
+        assert!(
+            reads * 4 < machine,
+            "{reads} stat reads with {machine} processes on the machine"
+        );
+    }
+
+    #[test]
+    fn stale_cgroup_names_of_both_prefixes_are_recognised() {
+        assert_eq!(
+            parse_name(OsStr::new("child-tree-12-345-0")),
+            Some((12, 345))
+        );
+        // Left by an owner on 0.1.0, published as proctree.
+        assert_eq!(parse_name(OsStr::new("proctree-12-345-7")), Some((12, 345)));
+        assert_eq!(parse_name(OsStr::new("other-12-345-0")), None);
+        assert_eq!(parse_name(OsStr::new("child-tree-12-345")), None);
+        assert_eq!(parse_name(OsStr::new("proctree-12-345-0-1")), None);
+    }
 }

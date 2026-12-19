@@ -3,7 +3,7 @@
 //!
 //! The cgroup scenarios need a delegated cgroup. Run them inside one, for
 //! example `systemd-run --user --scope -p Delegate=yes cargo test ...`, and
-//! set `PROCTREE_TEST_CGROUP=1` and pass `--include-ignored`. Without them
+//! set `CHILD_TREE_TEST_CGROUP=1` and pass `--include-ignored`. Without them
 //! the cgroup-only scenarios are reported as ignored and the others expect
 //! the process-group fallback.
 
@@ -19,14 +19,24 @@ use std::{
     time::{Duration, Instant},
 };
 
-use proctree::{Backend, Escapes, FallbackReason, Options, Tree, linux};
+use child_tree::{Backend, Escapes, FallbackReason, Options, Tree, linux};
 use rustix::process::{Pid, PidfdFlags, WaitId, WaitIdOptions, pidfd_open, waitid};
 
-const ROLE: &str = "PROCTREE_ROLE";
+const ROLE: &str = "CHILD_TREE_ROLE";
 const LIMIT: Duration = Duration::from_secs(20);
 
+/// Held by the tests that call `sweep_stale_cgroups`, so that one test's
+/// sweep does not remove the stale cgroup another test is setting up.
+static SWEEP: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn sweep_lock() -> std::sync::MutexGuard<'static, ()> {
+    SWEEP
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 fn expect_cgroup() -> bool {
-    std::env::var_os("PROCTREE_TEST_CGROUP").is_some()
+    std::env::var_os("CHILD_TREE_TEST_CGROUP").is_some()
 }
 
 /// The cgroup-only scenarios are `#[ignore]`d so that a run without a
@@ -35,7 +45,7 @@ fn expect_cgroup() -> bool {
 fn require_cgroup() {
     assert!(
         expect_cgroup(),
-        "set PROCTREE_TEST_CGROUP=1 and run inside a delegated cgroup"
+        "set CHILD_TREE_TEST_CGROUP=1 and run inside a delegated cgroup"
     );
 }
 
@@ -56,7 +66,7 @@ fn sleep_forever() -> ! {
     }
 }
 
-/// Fixture entry point; a no-op unless re-executed with `PROCTREE_ROLE`.
+/// Fixture entry point; a no-op unless re-executed with `CHILD_TREE_ROLE`.
 #[test]
 fn fixture_role() {
     let Ok(role) = std::env::var(ROLE) else {
@@ -158,7 +168,7 @@ fn pidfd_opens_and_reaps_a_zombie() {
 /// process group with the reason.
 #[test]
 fn auto_policy_follows_delegation() {
-    let (mut child, mut tree) = proctree::spawn(&mut fixture("sleeper")).unwrap();
+    let (mut child, mut tree) = child_tree::spawn(&mut fixture("sleeper")).unwrap();
     let containment = tree.containment();
     if expect_cgroup() {
         assert_eq!(containment.backend, Backend::Cgroup);
@@ -176,7 +186,7 @@ fn auto_policy_follows_delegation() {
 #[test]
 fn cgroup_can_be_disabled() {
     let options = Options::new().cgroup(linux::CgroupPolicy::Off);
-    let (mut child, mut tree) = proctree::spawn_with(&mut fixture("sleeper"), &options).unwrap();
+    let (mut child, mut tree) = child_tree::spawn_with(&mut fixture("sleeper"), &options).unwrap();
     let containment = tree.containment();
     assert_eq!(containment.backend, Backend::ProcessGroup);
     assert_eq!(containment.fallback, Some(FallbackReason::Disabled));
@@ -189,19 +199,19 @@ fn cgroup_can_be_disabled() {
 #[test]
 fn delegated_path_outside_own_cgroup_is_refused() {
     let options = Options::new().cgroup(linux::CgroupPolicy::Delegated(PathBuf::from(
-        "/sys/fs/cgroup/proctree-not-an-ancestor",
+        "/sys/fs/cgroup/child-tree-not-an-ancestor",
     )));
-    let error = proctree::spawn_with(&mut fixture("sleeper"), &options).unwrap_err();
+    let error = child_tree::spawn_with(&mut fixture("sleeper"), &options).unwrap_err();
     assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
 }
 
 /// The cgroup backend stops a grandchild that left the process group, and
 /// `close` removes the cgroup.
 #[test]
-#[ignore = "needs a delegated cgroup: PROCTREE_TEST_CGROUP=1 cargo test -- --include-ignored"]
+#[ignore = "needs a delegated cgroup: CHILD_TREE_TEST_CGROUP=1 cargo test -- --include-ignored"]
 fn cgroup_stops_an_escaped_grandchild() {
     require_cgroup();
-    let (mut child, mut tree) = proctree::spawn(&mut fixture("escaper")).unwrap();
+    let (mut child, mut tree) = child_tree::spawn(&mut fixture("escaper")).unwrap();
     let path = tree.cgroup_path().unwrap().to_owned();
     let (line, eof) = after_marker(child.stdout.take().unwrap(), "spawned");
     let grandchild: u32 = line.trim_start_matches("spawned ").parse().unwrap();
@@ -217,10 +227,10 @@ fn cgroup_stops_an_escaped_grandchild() {
 /// The polite stop reaches a grandchild that left the process group: SIGTERM
 /// goes to every member of the cgroup through a pidfd.
 #[test]
-#[ignore = "needs a delegated cgroup: PROCTREE_TEST_CGROUP=1 cargo test -- --include-ignored"]
+#[ignore = "needs a delegated cgroup: CHILD_TREE_TEST_CGROUP=1 cargo test -- --include-ignored"]
 fn cgroup_stop_reaches_an_escaped_grandchild_politely() {
     require_cgroup();
-    let (mut child, mut tree) = proctree::spawn(&mut fixture("escaper")).unwrap();
+    let (mut child, mut tree) = child_tree::spawn(&mut fixture("escaper")).unwrap();
     let (line, eof) = after_marker(child.stdout.take().unwrap(), "spawned");
     let _escapee = Escapee::new(line.trim_start_matches("spawned ").parse().unwrap());
     let stopped = tree.stop(&mut child, LIMIT).unwrap();
@@ -232,17 +242,17 @@ fn cgroup_stop_reaches_an_escaped_grandchild_politely() {
 /// A tree dropped without `close` leaves its cgroup on the pending list;
 /// the next spawn removes it.
 #[test]
-#[ignore = "needs a delegated cgroup: PROCTREE_TEST_CGROUP=1 cargo test -- --include-ignored"]
+#[ignore = "needs a delegated cgroup: CHILD_TREE_TEST_CGROUP=1 cargo test -- --include-ignored"]
 fn dropped_cgroup_is_removed_by_the_next_spawn() {
     require_cgroup();
-    let (mut child, tree) = proctree::spawn(&mut fixture("sleeper")).unwrap();
+    let (mut child, tree) = child_tree::spawn(&mut fixture("sleeper")).unwrap();
     let path = tree.cgroup_path().unwrap().to_owned();
     drop(tree);
     child.wait().unwrap();
     let until = Instant::now() + LIMIT;
     while path.exists() {
         assert!(Instant::now() < until, "pending cgroup was never removed");
-        let (mut other, other_tree) = proctree::spawn(&mut fixture("sleeper")).unwrap();
+        let (mut other, other_tree) = child_tree::spawn(&mut fixture("sleeper")).unwrap();
         other_tree.close(&mut other).unwrap();
         thread::sleep(Duration::from_millis(10));
     }
@@ -250,13 +260,14 @@ fn dropped_cgroup_is_removed_by_the_next_spawn() {
 
 /// A cgroup left by a dead owner is killed and removed by the sweep.
 #[test]
-#[ignore = "needs a delegated cgroup: PROCTREE_TEST_CGROUP=1 cargo test -- --include-ignored"]
+#[ignore = "needs a delegated cgroup: CHILD_TREE_TEST_CGROUP=1 cargo test -- --include-ignored"]
 fn sweep_removes_a_dead_owners_cgroup() {
     require_cgroup();
-    let (mut child, tree) = proctree::spawn(&mut fixture("sleeper")).unwrap();
+    let _sweep = sweep_lock();
+    let (mut child, tree) = child_tree::spawn(&mut fixture("sleeper")).unwrap();
     let parent = tree.cgroup_path().unwrap().parent().unwrap().to_owned();
     // PID 1's start time never matches, so the name marks a dead owner.
-    let stale = parent.join("proctree-1-0-0");
+    let stale = parent.join("child-tree-1-0-0");
     std::fs::create_dir(&stale).unwrap();
     let mut victim = fixture("sleeper").spawn().unwrap();
     std::fs::write(stale.join("cgroup.procs"), victim.id().to_string()).unwrap();
@@ -278,7 +289,7 @@ fn stop_counts_members() {
     command
         .args(["-c", "trap '' TERM; sleep 3600 & echo ready; wait"])
         .stdout(Stdio::piped());
-    let (mut child, mut tree) = proctree::spawn(&mut command).unwrap();
+    let (mut child, mut tree) = child_tree::spawn(&mut command).unwrap();
     let _ready = after_marker(child.stdout.take().unwrap(), "ready");
     let stopped = tree.stop(&mut child, Duration::from_millis(200)).unwrap();
     assert_eq!(stopped.observed, Some(2));
@@ -299,14 +310,14 @@ fn own_cgroup() -> PathBuf {
 /// or ran out of rounds, is still stopped through the process group, and the
 /// tree is not reported empty while it lives.
 #[test]
-#[ignore = "needs a delegated cgroup: PROCTREE_TEST_CGROUP=1 cargo test -- --include-ignored"]
+#[ignore = "needs a delegated cgroup: CHILD_TREE_TEST_CGROUP=1 cargo test -- --include-ignored"]
 fn cgroup_tree_stops_a_member_left_outside_the_cgroup() {
     require_cgroup();
     let mut command = Command::new("/bin/sh");
     command
         .args(["-c", "sleep 600 & echo stray $!; wait"])
         .stdout(Stdio::piped());
-    let (mut child, mut tree) = proctree::spawn(&mut command).unwrap();
+    let (mut child, mut tree) = child_tree::spawn(&mut command).unwrap();
     let (line, _eof) = after_marker(child.stdout.take().unwrap(), "stray");
     let stray: i32 = line.trim_start_matches("stray ").parse().unwrap();
     let _escapee = Escapee::new(stray);
@@ -324,14 +335,15 @@ fn cgroup_tree_stops_a_member_left_outside_the_cgroup() {
 
 /// A spawn that fails leaves no cgroup behind.
 #[test]
-#[ignore = "needs a delegated cgroup: PROCTREE_TEST_CGROUP=1 cargo test -- --include-ignored"]
+#[ignore = "needs a delegated cgroup: CHILD_TREE_TEST_CGROUP=1 cargo test -- --include-ignored"]
 fn failed_spawn_removes_its_cgroup() {
     require_cgroup();
+    let _sweep = sweep_lock();
     // Other tests in this process create and remove their own cgroups at the
     // same time, so wait for every cgroup that appeared to go away: theirs
     // are removed when they close or on the pending retry, a leaked one never
     // is.
-    let prefix = format!("proctree-{}-", std::process::id());
+    let prefix = format!("child-tree-{}-", std::process::id());
     let ours = || -> std::collections::BTreeSet<std::ffi::OsString> {
         std::fs::read_dir(own_cgroup())
             .unwrap()
@@ -340,7 +352,7 @@ fn failed_spawn_removes_its_cgroup() {
             .collect()
     };
     let before = ours();
-    let error = proctree::spawn(&mut Command::new("/nonexistent/proctree-test")).unwrap_err();
+    let error = child_tree::spawn(&mut Command::new("/nonexistent/child-tree-test")).unwrap_err();
     assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
     let until = Instant::now() + LIMIT;
     loop {
@@ -353,4 +365,63 @@ fn failed_spawn_removes_its_cgroup() {
         linux::sweep_stale_cgroups().unwrap();
         thread::sleep(Duration::from_millis(10));
     }
+}
+
+/// A child that forks at once leaves the early fork in this process's cgroup
+/// while the move is in flight; child-tree finds it there and moves it after
+/// the child, even when it left the process group.
+#[test]
+#[ignore = "needs a delegated cgroup: CHILD_TREE_TEST_CGROUP=1 cargo test -- --include-ignored"]
+fn cgroup_moves_an_early_fork_that_left_the_group() {
+    require_cgroup();
+    // One spawn escapes the move only some of the time without the
+    // re-adoption, so several spawns make a missing one show.
+    for _ in 0..5 {
+        let mut command = Command::new("/bin/sh");
+        command
+            .args(["-c", "setsid sleep 600 & echo early $!; exec sleep 600"])
+            .stdout(Stdio::piped());
+        let (mut child, mut tree) = child_tree::spawn(&mut command).unwrap();
+        let path = tree.cgroup_path().unwrap().to_owned();
+        let (line, _eof) = after_marker(child.stdout.take().unwrap(), "early");
+        let early: i32 = line.trim_start_matches("early ").parse().unwrap();
+        let _escapee = Escapee::new(early);
+        let procs = std::fs::read_to_string(path.join("cgroup.procs")).unwrap();
+        let held = procs.lines().any(|line| line == early.to_string());
+        tree.kill().unwrap();
+        tree.close(&mut child).unwrap();
+        assert!(
+            held,
+            "the early fork {early} stayed outside the tree's cgroup"
+        );
+    }
+}
+
+/// Members in a cgroup below the tree's, as when a member makes its own, are
+/// still counted and stopped: the tree's cgroups are read recursively.
+#[test]
+#[ignore = "needs a delegated cgroup: CHILD_TREE_TEST_CGROUP=1 cargo test -- --include-ignored"]
+fn cgroup_tree_reads_nested_cgroups() {
+    require_cgroup();
+    let mut command = Command::new("/bin/sh");
+    command
+        .args(["-c", "trap '' TERM; sleep 3600 & echo nested $!; wait"])
+        .stdout(Stdio::piped());
+    let (mut child, mut tree) = child_tree::spawn(&mut command).unwrap();
+    let path = tree.cgroup_path().unwrap().to_owned();
+    let (line, _eof) = after_marker(child.stdout.take().unwrap(), "nested");
+    let member: i32 = line.trim_start_matches("nested ").parse().unwrap();
+    let _escapee = Escapee::new(member);
+    // Assumes no controller is enabled in the tree's cgroup.subtree_control:
+    // with one, a process cannot sit in an inner cgroup.
+    let nested = path.join("nested");
+    std::fs::create_dir(&nested).unwrap();
+    std::fs::write(nested.join("cgroup.procs"), member.to_string()).unwrap();
+    let stopped = tree.stop(&mut child, Duration::from_millis(200)).unwrap();
+    assert_eq!(
+        stopped.observed,
+        Some(2),
+        "the nested member was not counted"
+    );
+    assert_ne!(state(u32::try_from(member).unwrap()), Some('S'));
 }

@@ -10,9 +10,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use proctree::linux;
+use child_tree::linux;
 
-const ROLE: &str = "PROCTREE_ROLE";
+const ROLE: &str = "CHILD_TREE_ROLE";
 const LIMIT: Duration = Duration::from_secs(20);
 
 fn fixture(role: &str) -> Command {
@@ -26,7 +26,7 @@ fn fixture(role: &str) -> Command {
     command
 }
 
-/// Fixture entry point; a no-op unless re-executed with `PROCTREE_ROLE`.
+/// Fixture entry point; a no-op unless re-executed with `CHILD_TREE_ROLE`.
 #[test]
 fn fixture_role() {
     let Ok(role) = std::env::var(ROLE) else {
@@ -62,7 +62,7 @@ fn subreaper_reaps_orphans_of_the_tree_only() {
     linux::enable_subreaper().unwrap();
     let mut unrelated = fixture("sleeper").stdout(Stdio::null()).spawn().unwrap();
     let mut command = fixture("orphaner");
-    let (mut child, mut tree) = proctree::spawn(&mut command).unwrap();
+    let (mut child, mut tree) = child_tree::spawn(&mut command).unwrap();
     let orphan: u32 = BufReader::new(child.stdout.take().unwrap())
         .lines()
         .find_map(|line| line.ok()?.split_once("orphan ")?.1.trim().parse().ok())
@@ -92,11 +92,11 @@ fn subreaper_reaps_orphans_of_the_tree_only() {
 /// that is orphaned to this process is reaped, so `close` does not wait for
 /// its zombie.
 #[test]
-#[ignore = "needs a delegated cgroup: PROCTREE_TEST_CGROUP=1 cargo test -- --include-ignored"]
+#[ignore = "needs a delegated cgroup: CHILD_TREE_TEST_CGROUP=1 cargo test -- --include-ignored"]
 fn subreaper_reaps_an_orphan_left_outside_the_cgroup() {
     assert!(
-        std::env::var_os("PROCTREE_TEST_CGROUP").is_some(),
-        "set PROCTREE_TEST_CGROUP=1 and run inside a delegated cgroup"
+        std::env::var_os("CHILD_TREE_TEST_CGROUP").is_some(),
+        "set CHILD_TREE_TEST_CGROUP=1 and run inside a delegated cgroup"
     );
     linux::enable_subreaper().unwrap();
     let mut command = Command::new("/bin/sh");
@@ -104,7 +104,7 @@ fn subreaper_reaps_an_orphan_left_outside_the_cgroup() {
         .args(["-c", "sleep 600 & echo stray $!; read line"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped());
-    let (mut child, tree) = proctree::spawn(&mut command).unwrap();
+    let (mut child, tree) = child_tree::spawn(&mut command).unwrap();
     assert!(tree.cgroup_path().is_some(), "no cgroup backend");
     let stray: u32 = BufReader::new(child.stdout.take().unwrap())
         .lines()

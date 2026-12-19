@@ -1,7 +1,7 @@
 //! Job Object ownership scenarios.
 //!
 //! The test binary re-executes itself as fixture processes selected by
-//! `PROCTREE_JOB_ROLE`. A descendant that inherits the reader's stdout keeps the
+//! `CHILD_TREE_JOB_ROLE`. A descendant that inherits the reader's stdout keeps the
 //! pipe open, so EOF on that pipe means every inheriting process is gone.
 
 #![cfg(windows)]
@@ -15,9 +15,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use proctree_windows::{AdoptError, Job, NEW_PROCESS_GROUP, SPAWN_FLAGS, file_identity};
+use child_tree_windows::{AdoptError, Job, NEW_PROCESS_GROUP, SPAWN_FLAGS, file_identity};
 
-const ROLE: &str = "PROCTREE_JOB_ROLE";
+const ROLE: &str = "CHILD_TREE_JOB_ROLE";
 const LIMIT: Duration = Duration::from_secs(20);
 const EXIT_CODE: u32 = 0x7007;
 
@@ -96,7 +96,7 @@ fn sleep_forever() -> ! {
     }
 }
 
-/// Fixture entry point; a no-op unless re-executed with `PROCTREE_JOB_ROLE`.
+/// Fixture entry point; a no-op unless re-executed with `CHILD_TREE_JOB_ROLE`.
 #[test]
 fn fixture_role() {
     let Ok(role) = std::env::var(ROLE) else {
@@ -105,6 +105,12 @@ fn fixture_role() {
     match role.as_str() {
         "sleeper" => sleep_forever(),
         "exit" => std::process::exit(0),
+        // Run a second thread of our own, report, and sleep.
+        "two_threads" => {
+            thread::spawn(|| sleep_forever());
+            println!("threads");
+            sleep_forever()
+        }
         // Spawn a grandchild that inherits stdout, then report and sleep.
         "spawner" | "spawn_and_exit" | "closer" => {
             let mut grandchild = fixture("sleeper");
@@ -279,6 +285,39 @@ fn adoption_failures_are_typed() {
     running.wait().unwrap();
 }
 
+/// A child with more than one thread is refused before anything is resumed,
+/// and the count covers every thread of the child.
+#[test]
+fn adoption_refuses_more_than_one_thread() {
+    let job = Job::new_kill_on_close().unwrap();
+    let mut child = fixture("two_threads").spawn().unwrap();
+    let _eof = after_marker(child.stdout.take().unwrap(), "threads");
+    match job.adopt(&child) {
+        // The fixture's own thread plus its main thread, and any thread the
+        // runtime or the loader started.
+        Err(AdoptError::ThreadCount(n)) => assert!(n >= 2, "{n}"),
+        other => panic!("unexpected {other:?}"),
+    }
+    child.kill().unwrap();
+    child.wait().unwrap();
+}
+
+/// A suspended child has exactly its primary thread: adoption resumes it.
+#[test]
+fn adoption_resumes_the_only_thread() {
+    let job = Job::new_kill_on_close().unwrap();
+    let mut child = fixture("two_threads")
+        .creation_flags(SPAWN_FLAGS)
+        .spawn()
+        .unwrap();
+    job.adopt(&child).unwrap();
+    // The marker appears only if the primary thread runs.
+    let _eof = after_marker(child.stdout.take().unwrap(), "threads");
+    assert!(job.contains(&child).unwrap());
+    job.terminate(EXIT_CODE).unwrap();
+    child.wait().unwrap();
+}
+
 /// A reaped tokio child has no handle: both entries report it without
 /// touching a stale handle.
 #[cfg(feature = "tokio")]
@@ -338,7 +377,7 @@ fn tokio_child_is_adopted() {
 #[test]
 fn file_identity_names_one_file() {
     let directory =
-        std::env::temp_dir().join(format!("proctree-file-identity-{}", std::process::id()));
+        std::env::temp_dir().join(format!("child-tree-file-identity-{}", std::process::id()));
     std::fs::create_dir_all(&directory).unwrap();
     let first = directory.join("first");
     let second = directory.join("second");

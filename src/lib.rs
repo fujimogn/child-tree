@@ -18,6 +18,12 @@
 //! On every OS the child gets its own process group, so a terminal's Ctrl+C
 //! reaches only the owner, which then stops the tree. Because a new process
 //! group is always created, the child does not receive the console's Ctrl+C.
+//!
+//! Every setting is passed in code: [`Options`] (Windows creation flags and
+//! [`linux::CgroupPolicy`]), the `grace` of [`Tree::stop`], and the `tokio`
+//! feature. child-tree reads no environment variables and no configuration
+//! files. The README's section "Configure it in code, not the environment" lists every setting, its
+//! default, and the values that are fixed.
 
 #![forbid(unsafe_code)]
 
@@ -78,8 +84,13 @@ pub enum Backend {
 pub enum Escapes {
     /// A descendant that leaves the process group is not stopped.
     NotStopped,
-    /// Every descendant is stopped, except one that leaves in the short
-    /// window between spawning the child and moving it into the cgroup.
+    /// Every descendant is stopped, except one that is in neither the tree's
+    /// cgroups nor its process group: one that leaves the group and loses its
+    /// parent before the move into the cgroup finishes, or one that leaves
+    /// the group and, at any time, moves itself out of the tree's cgroups.
+    /// With the subreaper on, a group member that moved to a cgroup other
+    /// than the owner's or the tree's is not reaped by the tree either, so
+    /// the group does not empty while its zombie lasts.
     AllExceptSpawnRace,
     /// No descendant can leave.
     All,
@@ -206,7 +217,7 @@ impl Options {
         Self::default()
     }
 
-    /// Windows creation flags to add to proctree's own (suspended start and
+    /// Windows creation flags to add to child-tree's own (suspended start and
     /// a new process group). Set them here, not with
     /// `CommandExt::creation_flags`, which [`spawn`] replaces.
     pub fn windows_creation_flags(mut self, flags: u32) -> Self {
@@ -388,6 +399,13 @@ impl Tree {
         self.check_leader(Some(child.id()))?;
         self.inner.kill()?;
         let deadline = Instant::now() + DRAIN_LIMIT;
+        // The leader usually goes last of the killed tree's first steps;
+        // wake when it exits instead of at the next backoff step.
+        // Only an unreaped leader is watched, so its PID cannot be another
+        // process's by now.
+        if child.try_wait()?.is_none() {
+            self.inner.wait_leader(DRAIN_LIMIT);
+        }
         let mut poll = Poll::new();
         while !self.is_empty(child)? {
             if Instant::now() >= deadline {

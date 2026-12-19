@@ -15,6 +15,30 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 
 [[package]]
+name = "child-tree"
+version = "0.1.1"
+dependencies = [
+ "child-tree-windows",
+ "rustix",
+ "tokio",
+]
+
+[[package]]
+name = "child-tree-macos"
+version = "0.1.1"
+dependencies = [
+ "libc",
+]
+
+[[package]]
+name = "child-tree-windows"
+version = "0.1.1"
+dependencies = [
+ "tokio",
+ "windows-sys",
+]
+
+[[package]]
 name = "errno"
 version = "0.3.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -60,30 +84,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "985e7ec9bb745e6ce6535b544d84d6cd6f7ad8bd711c398938ae983b91a766d9"
 dependencies = [
  "unicode-ident",
-]
-
-[[package]]
-name = "proctree"
-version = "0.1.0"
-dependencies = [
- "proctree-windows",
- "rustix",
- "tokio",
-]
-
-[[package]]
-name = "proctree-macos"
-version = "0.1.0"
-dependencies = [
- "libc",
-]
-
-[[package]]
-name = "proctree-windows"
-version = "0.1.0"
-dependencies = [
- "tokio",
- "windows-sys",
 ]
 
 [[package]]

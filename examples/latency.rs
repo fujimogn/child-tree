@@ -10,7 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use proctree::{Options, linux::CgroupPolicy};
+use child_tree::{Options, linux::CgroupPolicy};
 
 fn main() {
     let mut args = std::env::args().skip(1);
@@ -48,7 +48,7 @@ fn main() {
             let mut command = Command::new(&program[0]);
             command.args(&program[1..]);
             let start = Instant::now();
-            let (mut child, tree) = proctree::spawn_with(&mut command, &options).unwrap();
+            let (mut child, tree) = child_tree::spawn_with(&mut command, &options).unwrap();
             spawn.push(start.elapsed());
             backend = Some(tree.containment().backend);
             let start = Instant::now();

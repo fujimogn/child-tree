@@ -1,36 +1,88 @@
-# proctree
+<div align="center">
 
-Own a child process and everything it starts, with one API on Windows, Linux
-and macOS.
+<h1>child-tree</h1>
+
+<hr>
+
+[![Latest release](https://img.shields.io/github/v/release/fujimogn/child-tree?logo=github&color=brightgreen)](https://github.com/fujimogn/child-tree/releases/latest)
+[![MSRV 1.88](https://img.shields.io/badge/MSRV-1.88-orange?logo=rust)](./Cargo.toml)
+[![Platform: Linux, macOS and Windows](https://img.shields.io/badge/Platform-Linux_%7C_macOS_%7C_Windows-blue)](#what-each-os-guarantees)
+[![License: MIT OR Apache-2.0](https://img.shields.io/badge/License-MIT_OR_Apache--2.0-green)](./LICENSE-MIT)
+[![unsafe: forbidden in child-tree](https://img.shields.io/badge/unsafe-forbid_in_child--tree-success)](./src/lib.rs)
+
+</div>
+
+child-tree starts a child process as the root of a tree, holds every
+descendant with the strongest mechanism the OS offers, and stops the whole
+tree when you ask, when you close it, or when the tree is dropped. One API
+covers Windows, Linux and macOS, with `std::process` and `tokio::process`.
+
+child-tree is pre-1.0. Version 0.2 will settle the public API and be the
+first release on crates.io. Formerly published as proctree on GitHub; 0.1.1
+is the first version under this name. [Quick start](#quick-start) adds it to a
+project.
+
+## Stop a whole process tree with one call
 
 Killing a child process does not kill its children. A shell, a build tool or
 an engine that starts helpers leaves them running when you stop it, and they
-keep files, ports and pipes open. proctree starts the child as the root of a
-tree, holds every descendant with the strongest mechanism the OS offers, and
-stops the whole tree when you ask, when you close it, or when the tree is
-dropped.
+keep files, ports and pipes open. With child-tree, `stop`, `close` and drop
+reach the grandchildren too.
 
 ![On Windows the child starts suspended, joins a Job and then runs. On Linux with a delegated cgroup it moves into its own cgroup and early forks are moved after it. Elsewhere it leads a new process group. Stopping closes the Job, kills the cgroup or signals the group](docs/assets/flow-light.svg#gh-light-mode-only)
 ![On Windows the child starts suspended, joins a Job and then runs. On Linux with a delegated cgroup it moves into its own cgroup and early forks are moved after it. Elsewhere it leads a new process group. Stopping closes the Job, kills the cgroup or signals the group](docs/assets/flow-dark.svg#gh-dark-mode-only)
 
-## Example
+In the [0.1.0 tests](docs/release/v0-1-0.md#verification) on Windows, Linux
+and macOS, grandchildren were stopped, and descendants that left the process
+group were stopped or reported as the table below says for each OS.
+
+### A minimal example
 
 ```rust
 use std::{process::Command, time::Duration};
 
-let mut command = Command::new("sh");
-command.args(["-c", "sleep 60 & sleep 60"]);
-let (mut child, mut tree) = proctree::spawn(&mut command)?;
+fn main() -> std::io::Result<()> {
+    let mut command = Command::new("sh");
+    command.args(["-c", "sleep 60 & sleep 60"]);
+    let (mut child, mut tree) = child_tree::spawn(&mut command)?;
 
-// `child` is the usual std::process::Child: pipes, try_wait and wait work.
-// Ask the tree to stop (SIGTERM on Unix), wait up to 2 s, then kill the rest.
-let stopped = tree.stop(&mut child, Duration::from_secs(2))?;
-println!("forced: {}, status: {:?}", stopped.forced, stopped.status);
-# Ok::<(), std::io::Error>(())
+    // `child` is the usual std::process::Child: pipes, try_wait and wait work.
+    // Ask the tree to stop (SIGTERM on Unix), wait up to 2 s, then kill the rest.
+    let stopped = tree.stop(&mut child, Duration::from_secs(2))?;
+    println!("forced: {}, status: {:?}", stopped.forced, stopped.status);
+    Ok(())
+}
 ```
 
 With the `tokio` feature, `spawn_tokio`, `stop_async` and `close_async` do the
 same for `tokio::process` without blocking the runtime.
+
+## Spawn stays fast on a busy machine
+
+On Linux with a cgroup, `spawn` looks only at the processes in your cgroup and
+the tree's. With 4,555 processes on the machine, 200 spawns and closes ran
+99.6% fewer instructions than in 0.1.0, and the cost no longer grows with the
+number of processes ([0.1.1 release notes](docs/release/v0-1-1.md#performance)).
+
+<a id="quick-start"></a>
+
+## Quick start
+
+1. Add the dependency (child-tree is not on crates.io yet):
+
+   ```toml
+   [dependencies]
+   child-tree = { git = "https://github.com/fujimogn/child-tree", tag = "v0.1.1" }
+   # optional: features = ["tokio"]
+   ```
+
+2. Spawn with `child_tree::spawn` instead of `Command::spawn`, and keep both
+   the `Child` and the `Tree`, as in the [minimal example](#a-minimal-example).
+3. On Linux, run under a delegated cgroup to hold descendants that leave the
+   process group (see [Linux setup](#linux-setup)), and check
+   `tree.containment()` for what you got.
+
+Rust 1.88 or later.
 
 ## What each OS guarantees
 
@@ -40,7 +92,7 @@ code that needs a guarantee can check it instead of assuming it.
 | | Windows | Linux, delegated cgroup | Linux / macOS, process group |
 | --- | --- | --- | --- |
 | Backend | Job Object (kill on close) | cgroup v2 of its own | process group led by the child |
-| Descendant that calls `setsid` / `setpgid` | stopped | stopped, except one that left the group **and** lost its parent before the move ([spawn race](#the-spawn-race)) | **not** stopped |
+| Descendant that calls `setsid` / `setpgid` | stopped | stopped, except one that left the group and either lost its parent before the move or moved itself out of the tree's cgroups ([spawn race](#the-spawn-race)) | **not** stopped |
 | Owner process crashes | descendants stop | descendants remain until `linux::sweep_stale_cgroups` | descendants remain |
 | Polite stop in `stop` | none: ask the child first (close stdin, send a message) | `SIGTERM` to every member and to the group | `SIGTERM` to the group |
 | `Containment::escapes` | `All` | `AllExceptSpawnRace` | `NotStopped` |
@@ -52,12 +104,12 @@ process group, so a member that could not be moved into the cgroup is still
 stopped.
 
 - **Process groups and reused PIDs.** Both Unix backends signal the process
-  group (the cgroup backend does so in addition to the cgroup). proctree
+  group (the cgroup backend does so in addition to the cgroup). child-tree
   stops signalling a group once it has seen it empty, but if every member
   exits and the group ID is reused between two checks, a signal could reach
   unrelated processes. Not signalling another program's processes is outside
   the guarantee of either Unix backend.
-- **Windows and an enclosing Job.** proctree's Job nests inside a Job the
+- **Windows and an enclosing Job.** child-tree's Job nests inside a Job the
   parent is already in (as under SSH or a CI runner). If that Job forbids
   nested Jobs, `spawn` fails with the reason instead of running the child
   unheld.
@@ -84,65 +136,132 @@ and permanent.
 
 ### The spawn race
 
-A process can only be moved into a cgroup after it exists. proctree moves the
+A process can only be moved into a cgroup after it exists. child-tree moves the
 child, then moves the members of its process group and their descendants that
 were started before the move finished. A descendant that both left the group
 and lost its parent in that window, typically within the first milliseconds,
-stays outside. On Windows the child starts suspended and has no such window.
+stays outside. child-tree looks for early forks only in your own cgroup and the
+tree's, not in every process on the machine, so one that moves itself to
+another cgroup in that window stays outside too. On Windows the child starts
+suspended and has no such window.
 
-## Cost
+Outside that window, the cgroup holds every member, but a member may move
+itself out of the tree's cgroups later, into any cgroup it is allowed to write
+to. If it also left the process group, `kill` does not reach it. If it stayed
+in the group, `kill` reaches it, but with the subreaper on its zombie is not
+reaped by the tree, because child-tree looks for members only in your cgroup
+and the tree's; then the group does not empty and `close` times out.
+`Escapes::AllExceptSpawnRace` covers both cases.
 
-Release build, 200 spawns of a trivial program; p50 (p90).
+child-tree reads your own cgroup when it first spawns a tree. If your process
+is moved to another cgroup afterwards, start a new process instead of
+spawning more trees from the moved one.
+
+## Configure it in code, not the environment
+
+Everything a caller can change is passed in code. This is the full list.
+
+| Setting | Where | Default | OS | Effect |
+| --- | --- | --- | --- | --- |
+| `Options::windows_creation_flags(flags)` | `spawn_with`, `spawn_tokio_with` | none | Windows (ignored elsewhere) | Creation flags added to child-tree's own (suspended start, new process group). Flags set on the `Command` itself are replaced. |
+| `Options::cgroup(linux::CgroupPolicy::Auto)` | same | yes | Linux (ignored elsewhere) | Use a cgroup when your cgroup or an ancestor is marked delegated, else the process group. |
+| `linux::CgroupPolicy::Off` | same | | Linux | Always use the process group. |
+| `linux::CgroupPolicy::Delegated(path)` | same | | Linux | Use a cgroup below your own cgroup; `path` is the delegated cgroup (your own or an ancestor) that carries no mark. A wrong path makes `spawn` fail instead of falling back. |
+| `grace` of `Tree::stop`, `Tree::stop_async` | each call | none | all | How long to wait after the polite request before killing. A value too long to add to the clock, such as `Duration::MAX`, waits without a limit. |
+| feature `tokio` | `Cargo.toml` | off | all | Adds `spawn_tokio`, `spawn_tokio_with`, `stop_async`, `close_async` and `is_empty_tokio`. |
+| `linux::enable_subreaper()` | once per process | off | Linux 5.4+ | Orphaned members become your children so the tree can reap them. Process-wide and permanent. |
+| `linux::sweep_stale_cgroups()` | at startup | not run | Linux | Removes cgroups left by an owner that crashed. |
+
+How to choose the cgroup policy: keep `Auto` unless you need a guarantee.
+Use `Delegated(path)` when your program must not run unheld by a cgroup, and
+`Off` when you want the same behaviour as macOS. See [Linux setup](#linux-setup).
+
+Stopping: `kill` kills every process at once and returns without waiting.
+`stop` sends the polite request, waits up to `grace`, then kills, and reports
+what happened in `Stopped`. `close` kills and waits for the tree to empty, then
+releases it. Dropping a `Tree` kills it without waiting.
+
+What you got: `Tree::containment()` reports the `backend` in use, which
+`escapes` are still stopped, whether descendants stop when the owner crashes,
+and on Linux the `fallback` reason when the process group is used instead of a
+cgroup. Check it at run time rather than assuming the setting took effect.
+
+child-tree reads no environment variables and no configuration files. The
+caller passes every value, so the behaviour is visible at the call site and a
+library deep in a program cannot be reconfigured by its environment. If your
+program keeps settings in a file or the environment, read them there and pass
+them in.
+
+Fixed values, which cannot be changed:
+
+- Polling while waiting starts at 50 µs and doubles up to 10 ms.
+- `close` and the kill after `stop` wait at most 5 seconds for the tree to
+  empty, then return a timeout error.
+- After moving the child into a cgroup, stray group members are moved in up
+  to 8 rounds.
+- Tree cgroups are named `child-tree-<pid>-<start>-<n>`.
+
+If you need one of these to change, please open an issue.
+
+## What it costs
+
+Wall time with [`examples/latency.rs`](examples/latency.rs): a release build,
+200 spawns of `true`, p50 (p90), no A/A run.
 
 | | `spawn` | `close` | std `spawn` | std `kill` + `wait` |
 | --- | ---: | ---: | ---: | ---: |
-| Linux, process group | 146 µs (183) | 133 µs (147) | 137 µs (171) | 105 µs (132) |
-| Linux, cgroup | 2.6 ms (3.8) | 71 µs (103) | 147 µs (179) | 112 µs (144) |
+| Linux, process group | 157 µs (326) | 115 µs (179) | 145 µs (225) | 106 µs (160) |
+| Linux, cgroup | 383 µs (707) | 278 µs (638) | 145 µs (225) | 106 µs (160) |
 | macOS, process group | 1.56 ms (1.83) | 83 µs (89) | 1.54 ms (1.70) | 25 µs (30) |
 | Windows, Job | 23 ms (26) | 1.1 ms (1.2) | 1.4 ms (1.8) | 0.44 ms (0.58) |
 
-- On Linux with a cgroup, most of `spawn` is one scan of `/proc` to find early
-  forks, so it grows with the number of processes on the machine:
+- On Linux with a cgroup, `spawn` looks for early forks only among the
+  processes in your cgroup and the tree's, so its cost no longer grows with
+  the number of processes on the machine. Up to 0.1.0 it scanned all of
+  `/proc`, which took 24 ms at 4,530 processes. With 4,555 processes, one
+  spawn and close now runs 99.6% fewer instructions than in 0.1.0 (instruction
+  counts with `perf stat`, not the wall times above):
 
-  | Processes on the machine | Scan p50 (p90) |
-  | ---: | ---: |
-  | 516 | 1.6 ms (2.0) |
-  | 1,520 | 5.5 ms (7.3) |
-  | 4,530 | 24 ms (33) |
+  ![Instructions for 200 spawns and closes with 4,555 processes: 27,659,138,594 in 0.1.0, 110,529,917 in 0.1.1](docs/assets/release/v0-1-1-spawn-4555-light.svg#gh-light-mode-only)
+  ![Instructions for 200 spawns and closes with 4,555 processes: 27,659,138,594 in 0.1.0, 110,529,917 in 0.1.1](docs/assets/release/v0-1-1-spawn-4555-dark.svg#gh-dark-mode-only)
 
-  The move itself takes about 40 µs. In 400 measured spawns, one round of
-  moving settled the tree in all but one, which needed two.
+  `close` includes waiting for the child to exit, so it is longer when the
+  child is closed right after `spawn`. The record is in
+  [docs/measurements/linux-cgroup-spawn.md](docs/measurements/linux-cgroup-spawn.md).
 - On Windows, `spawn` is about 16 times slower than std's. The likely cause is
   the system-wide thread snapshot used to resume the suspended child; this has
   not been measured phase by phase yet.
 
-Conditions: Linux 7.3 x86_64 VM, Apple M5 Pro on macOS, and a Windows x86_64
-PC; Rust 1.100.1; machines under ordinary load, no A/A run, so the numbers are
-indicative. The program is [`examples/latency.rs`](examples/latency.rs).
+Conditions for the wall-time table: Linux 7.3 x86_64 VM (measured on 0.1.1),
+Apple M5 Pro on macOS and a Windows x86_64 PC (measured on 0.1.0); Rust
+1.100.1; ordinary load, so the numbers are indicative. The figure counts
+instructions with `perf stat` in a different program, 3 runs per version, with
+an A/A run; see the record.
 
-## Use
-
-proctree is not on crates.io. Depend on the repository:
-
-```toml
-[dependencies]
-proctree = { git = "https://github.com/fujimogn/proctree", tag = "v0.1.0" }
-# optional: features = ["tokio"]
-```
-
-Rust 1.88 or later.
-
-## Crates
+## Crates in this repository
 
 | Crate | Use |
 | --- | --- |
-| `proctree` | the cross-platform tree; start here |
-| `proctree-windows` | the Windows Job Object underneath, for callers that need the Job itself |
-| `proctree-macos` | read-only macOS process observations (group members, start time, zombie state); a separate building block that `proctree` itself does not use |
+| `child-tree` | the cross-platform tree; start here |
+| `child-tree-windows` | the Windows Job Object underneath, for callers that need the Job itself |
+| `child-tree-macos` | read-only macOS process observations (group members, start time, zombie state); a separate building block that `child-tree` itself does not use |
 
-`proctree` itself has no `unsafe` code. The two OS crates keep `unsafe` in a
+`child-tree` itself has no `unsafe` code. The two OS crates keep `unsafe` in a
 few small functions, each a single block around one system call.
+
+## Contributing
+
+Bug reports and ideas are welcome as
+[issues](https://github.com/fujimogn/child-tree/issues). Include the OS and
+version, the Rust version, what `Tree::containment()` reported, and a small
+program that shows the problem. The source is developed in another repository
+and published here, so pull requests are read but may be applied by hand.
+
+## Security
+
+Report vulnerabilities privately as described in [SECURITY.md](SECURITY.md).
 
 ## License
 
-Licensed under either of MIT or Apache-2.0, at your option.
+Licensed under either of [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at
+your option.

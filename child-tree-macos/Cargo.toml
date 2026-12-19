@@ -1,0 +1,20 @@
+[package]
+categories = ["os::macos-apis"]
+description = "Read-only macOS process observations with safe wrappers"
+edition = "2024"
+keywords = ["process", "macos", "process-group", "libproc", "sigchld"]
+license = "MIT OR Apache-2.0"
+name = "child-tree-macos"
+readme = "README.md"
+repository = "https://github.com/fujimogn/child-tree"
+rust-version = "1.88"
+version = "0.1.1"
+
+[package.metadata.docs.rs]
+default-target = "aarch64-apple-darwin"
+
+[lints.rust]
+unsafe_code = "deny"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "=0.2.191"

@@ -250,15 +250,22 @@ impl Tree {
     /// Live members, counted on Linux from the cgroup or `/proc`.
     #[cfg(target_os = "linux")]
     pub(crate) fn count(&self) -> Option<u32> {
-        let members = match &self.cgroup {
-            Some(cgroup) => cgroup.members(),
+        let live = match &self.cgroup {
+            Some(cgroup) => {
+                let mut reader = linux_sys::StatReader::default();
+                cgroup
+                    .members()
+                    .into_iter()
+                    .filter(|&pid| reader.read(pid).is_some_and(|stat| stat.state != b'Z'))
+                    .count()
+            }
             None if self.empty => return Some(0),
-            None => linux_sys::group_members(self.group.as_raw_nonzero().get()),
+            // The scan already read each member's state.
+            None => linux_sys::group_members(self.group.as_raw_nonzero().get())
+                .into_iter()
+                .filter(|(_, stat)| stat.state != b'Z')
+                .count(),
         };
-        let live = members
-            .into_iter()
-            .filter(|&pid| linux_sys::stat(pid).is_some_and(|stat| stat.state != b'Z'))
-            .count();
         u32::try_from(live).ok()
     }
 
@@ -299,7 +306,19 @@ impl Tree {
                 .map(Cgroup::members)
                 .unwrap_or_default();
             if !self.empty {
-                members.extend(linux_sys::group_members(self.group.as_raw_nonzero().get()));
+                let group = self.group.as_raw_nonzero().get();
+                // Only the processes that can belong to the tree are looked
+                // at when there is a cgroup; otherwise every process.
+                match &self.cgroup {
+                    Some(cgroup) => members.extend(cgroup.group_members_outside(group)),
+                    None => {
+                        members.extend(
+                            linux_sys::group_members(group)
+                                .into_iter()
+                                .map(|(pid, _)| pid),
+                        );
+                    }
+                }
             }
             let leader = self.group.as_raw_nonzero().get();
             self.ledger.record(members, leader);
@@ -347,7 +366,7 @@ mod tests {
 
     fn hold_with_missing_cgroup(strict: bool) -> Hold {
         Hold {
-            decision: Some(Ok(Cgroup::at("/nonexistent/proctree-test".into()))),
+            decision: Some(Ok(Cgroup::at("/nonexistent/child-tree-test".into()))),
             strict,
         }
     }
@@ -386,5 +405,30 @@ mod tests {
         let mut child = sleeper();
         assert!(hold_with_missing_cgroup(true).finish(child.id()).is_err());
         assert!(!child.wait().unwrap().success());
+    }
+}
+
+impl Tree {
+    /// Wait up to `limit` for the leader to exit, waking as soon as it does.
+    /// The caller has checked that the leader is not reaped yet. Returns at
+    /// once where the leader cannot be watched.
+    pub(crate) fn wait_leader(&self, limit: std::time::Duration) {
+        #[cfg(target_os = "linux")]
+        {
+            use rustix::{
+                event::{PollFd, PollFlags, Timespec, poll},
+                process::{PidfdFlags, pidfd_open},
+            };
+            let Ok(pidfd) = pidfd_open(self.group, PidfdFlags::empty()) else {
+                return;
+            };
+            let timeout = Timespec::try_from(limit).unwrap_or(Timespec {
+                tv_sec: i64::MAX,
+                tv_nsec: 0,
+            });
+            let _ = poll(&mut [PollFd::new(&pidfd, PollFlags::IN)], Some(&timeout));
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = limit;
     }
 }

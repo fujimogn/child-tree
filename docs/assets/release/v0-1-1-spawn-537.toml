@@ -1,0 +1,26 @@
+# Record: docs/measurements/linux-cgroup-spawn.md:24-26 (0.1.0) and :30-32 (0.1.1).
+# Values are instructions:u + instructions:k of the measuring program, the
+# median of 3 runs of 200 spawn and close. The A/A width is the largest
+# difference between two runs of 0.1.0. No paired order differences were taken.
+locale = "en"
+kind = "comparison"
+title = "Spawn and close, 537 processes"
+subtitle = "200 runs of true in a delegated cgroup"
+metric = "Instructions, user and kernel"
+unit = "instructions"
+summary = "percent"
+
+[before]
+value = 3164345977
+source = "docs/measurements/linux-cgroup-spawn.md:24-26"
+
+[after]
+value = 110989906
+source = "docs/measurements/linux-cgroup-spawn.md:30-32"
+
+[aa]
+value = 48299073
+source = "docs/measurements/linux-cgroup-spawn.md:24-26"
+
+[theme]
+mode = "light-dark"

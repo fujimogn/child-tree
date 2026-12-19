@@ -10,11 +10,11 @@ use std::{
     process::{Child, Command},
 };
 
-use proctree_windows::{Job, NEW_PROCESS_GROUP, SPAWN_FLAGS};
+use child_tree_windows::{Job, NEW_PROCESS_GROUP, SPAWN_FLAGS};
 
 use crate::{Backend, Containment, Escapes, Options};
 
-/// proctree's own flags plus the caller's extra flags.
+/// child-tree's own flags plus the caller's extra flags.
 fn creation_flags(options: &Options) -> u32 {
     SPAWN_FLAGS | NEW_PROCESS_GROUP | options.windows_creation_flags
 }
@@ -26,6 +26,11 @@ const KILLED_EXIT_CODE: u32 = 1;
 pub(crate) struct Tree {
     leader: u32,
     job: Job,
+}
+
+impl Tree {
+    /// The backoff in `close` is short enough on Windows; nothing to watch.
+    pub(crate) fn wait_leader(&self, _limit: std::time::Duration) {}
 }
 
 pub(crate) fn spawn(command: &mut Command, options: &Options) -> io::Result<(Child, Tree)> {
@@ -100,7 +105,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn extra_flags_are_added_to_proctree_flags() {
+    fn extra_flags_are_added_to_child_tree_flags() {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let options = Options::new().windows_creation_flags(CREATE_NO_WINDOW);
         assert_eq!(
