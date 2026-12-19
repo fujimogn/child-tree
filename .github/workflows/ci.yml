@@ -48,7 +48,7 @@ jobs:
           --setenv=PATH="$PATH" --setenv=HOME="$HOME" --setenv=CHILD_TREE_TEST_CGROUP=1
           --setenv=CARGO_TERM_COLOR=always --setenv=RUSTFLAGS="$RUSTFLAGS"
           --working-directory="$PWD"
-          cargo test --workspace --all-features -- --include-ignored
+          "$(command -v cargo)" test --workspace --all-features -- --include-ignored
 
   msrv:
     if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository
