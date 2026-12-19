@@ -249,21 +249,23 @@ pub struct Stopped {
 }
 
 /// Why [`Tree::detach`] failed, with the tree, which still holds its
-/// processes. Dropping the error drops the tree, which kills them.
+/// processes, as [`std::io::IntoInnerError`] hands back its writer.
+/// Dropping the error drops the tree, which kills them; converting it into
+/// an [`io::Error`] does too.
 #[derive(Debug)]
-pub struct DetachError {
-    tree: Box<Tree>,
+pub struct DetachError<T = Tree> {
+    tree: Box<T>,
     error: io::Error,
 }
 
-impl DetachError {
+impl<T> DetachError<T> {
     /// The error from the OS.
     pub fn error(&self) -> &io::Error {
         &self.error
     }
 
-    /// The tree, unchanged, to close or retry.
-    pub fn into_tree(self) -> Tree {
+    /// The tree, to close or to detach again.
+    pub fn into_inner(self) -> T {
         *self.tree
     }
 
@@ -271,15 +273,27 @@ impl DetachError {
     pub fn into_error(self) -> io::Error {
         self.error
     }
+
+    /// The error from the OS and the tree.
+    pub fn into_parts(self) -> (io::Error, T) {
+        (self.error, *self.tree)
+    }
 }
 
-impl std::fmt::Display for DetachError {
+impl<T> From<DetachError<T>> for io::Error {
+    /// The error from the OS; the tree is dropped, which kills it.
+    fn from(error: DetachError<T>) -> Self {
+        error.error
+    }
+}
+
+impl<T> std::fmt::Display for DetachError<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "cannot detach the tree: {}", self.error)
     }
 }
 
-impl std::error::Error for DetachError {
+impl<T: std::fmt::Debug> std::error::Error for DetachError<T> {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         Some(&self.error)
     }
@@ -622,9 +636,11 @@ impl Tree {
     /// closed; the processes stay in the job. With a Linux cgroup, the
     /// members are moved back to this process's cgroup and the tree's cgroup
     /// is removed, so that [`linux::sweep_stale_cgroups`] never finds them.
-    /// If that fails, the tree is handed back unchanged in the error. With a
-    /// process group nothing is sent. The caller still owns `Child`: wait for
-    /// it, or drop it, as usual.
+    /// If that fails, the error hands the tree back, still holding its
+    /// processes; the members already moved are put back as far as the
+    /// kernel allows, and one that cannot be is left in this process's
+    /// cgroup. With a process group nothing is sent. The caller still owns
+    /// `Child`: wait for it, or drop it, as usual.
     pub fn detach(mut self) -> Result<(), DetachError> {
         match self.inner.detach() {
             Ok(()) => Ok(()),
