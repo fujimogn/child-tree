@@ -16,7 +16,10 @@ use std::{
 };
 
 use windows_sys::Win32::{
-    Foundation::{HANDLE, NTSTATUS, STATUS_NO_MORE_ENTRIES, WAIT_OBJECT_0, WAIT_TIMEOUT},
+    Foundation::{
+        DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE, NTSTATUS, STATUS_NO_MORE_ENTRIES,
+        WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    },
     System::{
         Console::{CTRL_BREAK_EVENT, GenerateConsoleCtrlEvent},
         JobObjects::{
@@ -27,7 +30,7 @@ use windows_sys::Win32::{
             TerminateJobObject,
         },
         Threading::{
-            CREATE_NEW_PROCESS_GROUP, CREATE_SUSPENDED, INFINITE, ResumeThread,
+            CREATE_NEW_PROCESS_GROUP, CREATE_SUSPENDED, GetCurrentProcess, INFINITE, ResumeThread,
             THREAD_SUSPEND_RESUME, WaitForSingleObject,
         },
     },
@@ -103,6 +106,8 @@ pub enum AdoptError {
     NotSuspended(u32),
     /// Another OS call needed to find or resume the thread failed.
     Resume(io::Error),
+    /// The child's handle could not be duplicated for the caller.
+    Hold(io::Error),
 }
 
 impl std::fmt::Display for AdoptError {
@@ -121,6 +126,7 @@ impl std::fmt::Display for AdoptError {
                 "child was not suspended exactly once (suspend count {count})"
             ),
             Self::Resume(error) => write!(f, "cannot resume the child: {error}"),
+            Self::Hold(error) => write!(f, "cannot duplicate the child's handle: {error}"),
         }
     }
 }
@@ -131,7 +137,9 @@ impl From<AdoptError> for io::Error {
     fn from(error: AdoptError) -> Self {
         let kind = match &error {
             AdoptError::HandleUnavailable => io::ErrorKind::InvalidInput,
-            AdoptError::Assign(error) | AdoptError::Resume(error) => error.kind(),
+            AdoptError::Assign(error) | AdoptError::Resume(error) | AdoptError::Hold(error) => {
+                error.kind()
+            }
             AdoptError::ThreadCount(_) | AdoptError::NotSuspended(_) => io::ErrorKind::InvalidData,
         };
         io::Error::new(kind, error)
@@ -203,29 +211,58 @@ impl Job {
     /// Walking them needs `PROCESS_QUERY_INFORMATION` on the process handle,
     /// which the handles of std and tokio children have.
     pub fn adopt(&self, child: &impl AsHandle) -> Result<(), AdoptError> {
-        self.adopt_raw(child.as_handle().as_raw_handle())
+        self.adopt_raw(child.as_handle().as_raw_handle(), false)
+            .map(|_| ())
     }
 
     /// [`Job::adopt`] for a tokio child. A child that tokio has already
     /// reaped has no handle and is reported as [`AdoptError::HandleUnavailable`].
+    ///
+    /// tokio's `Child` does not lend its handle, so this also returns a
+    /// duplicate of it, with the same access: while it is open, the child's
+    /// PID cannot be reused, and [`wait_exit`] can wait on it.
     #[cfg(feature = "tokio")]
-    pub fn adopt_tokio_child(&self, child: &tokio::process::Child) -> Result<(), AdoptError> {
+    pub fn adopt_tokio_child(
+        &self,
+        child: &tokio::process::Child,
+    ) -> Result<OwnedHandle, AdoptError> {
         // While `child` is borrowed it cannot be reaped, so the handle stays
         // open for the whole call.
         let process = child.raw_handle().ok_or(AdoptError::HandleUnavailable)?;
-        self.adopt_raw(process)
+        self.adopt_raw(process, true)?
+            .ok_or(AdoptError::HandleUnavailable)
     }
 
     /// `process` must be a process handle that stays open for the whole call:
-    /// the public entries pass a handle borrowed from a live child.
+    /// the public entries pass a handle borrowed from a live child. With
+    /// `hold`, a duplicate of it is returned.
     #[allow(unsafe_code)]
-    fn adopt_raw(&self, process: RawHandle) -> Result<(), AdoptError> {
+    fn adopt_raw(&self, process: RawHandle, hold: bool) -> Result<Option<OwnedHandle>, AdoptError> {
         // SAFETY: the callers borrow `process` from a child that cannot be
         // reaped during the call, so it is a live process handle throughout.
-        // Each thread handle `NtGetNextThread` returns on success is new and
-        // owned exactly once, and is closed on drop; the handle passed as the
-        // cursor stays open until the next call returns.
+        // The duplicate and each thread handle `NtGetNextThread` returns on
+        // success are new and owned exactly once, and are closed on drop; the
+        // handle passed as the cursor stays open until the next call returns.
         unsafe {
+            let held = if hold {
+                let mut duplicate: HANDLE = ptr::null_mut();
+                let current = GetCurrentProcess();
+                if DuplicateHandle(
+                    current,
+                    process,
+                    current,
+                    &raw mut duplicate,
+                    0,
+                    0,
+                    DUPLICATE_SAME_ACCESS,
+                ) == 0
+                {
+                    return Err(AdoptError::Hold(io::Error::last_os_error()));
+                }
+                Some(OwnedHandle::from_raw_handle(duplicate))
+            } else {
+                None
+            };
             if AssignProcessToJobObject(self.handle.as_raw_handle(), process) == 0 {
                 return Err(AdoptError::Assign(io::Error::last_os_error()));
             }
@@ -267,8 +304,8 @@ impl Job {
             if previous != 1 {
                 return Err(AdoptError::NotSuspended(previous));
             }
+            Ok(held)
         }
-        Ok(())
     }
 
     /// Terminate every process in the job with `exit_code`.
@@ -364,12 +401,18 @@ fn wait_raw(process: RawHandle, limit: Duration) -> io::Result<bool> {
     match unsafe { WaitForSingleObject(process, millis) } {
         WAIT_OBJECT_0 => Ok(true),
         WAIT_TIMEOUT => Ok(false),
-        _ => Err(io::Error::last_os_error()),
+        WAIT_FAILED => Err(io::Error::last_os_error()),
+        other => Err(io::Error::other(format!(
+            "WaitForSingleObject returned {other:#x}"
+        ))),
     }
 }
 
 /// Send `CTRL_BREAK_EVENT` to the console process group `process_group`, the
-/// process ID of a process started with [`NEW_PROCESS_GROUP`]. The event
+/// process ID of a live process started with [`NEW_PROCESS_GROUP`]. Pass
+/// only such a PID, and hold a handle to that process so that the PID cannot
+/// have been reused: the console treats a group ID that no live process
+/// leads in ways that are not documented. The event
 /// reaches only the members of that group attached to this process's
 /// console: a process started with `CREATE_NO_WINDOW`, `DETACHED_PROCESS` or
 /// `CREATE_NEW_CONSOLE`, one that has started a group of its own, or one

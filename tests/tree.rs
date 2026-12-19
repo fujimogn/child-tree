@@ -42,6 +42,23 @@ fn fixture_role() {
     };
     match role.as_str() {
         "sleeper" => sleep_forever(),
+        // Without a console, stop a tree that asks for Ctrl+Break: the
+        // request fails, so stop must kill at once instead of waiting.
+        #[cfg(windows)]
+        "detached_stopper" => {
+            let options = Options::new().windows_ctrl_break(true);
+            let (mut child, mut tree) =
+                child_tree::spawn_with(&mut fixture("sleeper"), &options).unwrap();
+            let request_failed = tree.request_stop().is_err();
+            let started = Instant::now();
+            let stopped = tree.stop(&mut child, Duration::from_secs(60)).unwrap();
+            println!(
+                "stopped request_failed={request_failed} forced={} ms={}",
+                stopped.forced,
+                started.elapsed().as_millis()
+            );
+            std::process::exit(0)
+        }
         // Exit once stdin closes: the owner's polite stop request.
         "until_stdin_closes" => {
             let _ = io::stdin().read_to_end(&mut Vec::new());
@@ -436,6 +453,18 @@ fn request_stop_does_not_kill() {
         .expect("a member kept the pipe open");
 }
 
+/// A tree of the child alone, killed, is `Empty`: this process reaps the
+/// child, so no zombie is left for another parent.
+#[test]
+fn a_killed_child_alone_leaves_the_tree_empty() {
+    let (mut child, mut tree) = child_tree::spawn(&mut fixture("sleeper")).unwrap();
+    tree.kill().unwrap();
+    assert_eq!(
+        tree.wait_empty(&mut child, LIMIT).unwrap(),
+        TreeState::Empty
+    );
+}
+
 /// `wait_empty` returns as soon as the tree settles, well before its limit.
 #[test]
 fn wait_empty_returns_once_settled() {
@@ -554,12 +583,14 @@ fn ctrl_break_is_sent_only_when_chosen() {
     );
     tree.close(&mut child).unwrap();
 
-    // The spawner and its grandchild share the group. The grandchild may
-    // still be starting when the spawner reports, and a process not yet on
-    // the console misses the event, so it is sent until the tree empties.
+    // The spawner and its grandchild share the group. A process still
+    // starting is not on the console yet and misses the event, and once the
+    // spawner has exited nothing more is sent, so the grandchild is given
+    // time to start first.
     let options = Options::new().windows_ctrl_break(true);
     let (mut child, mut tree) = child_tree::spawn_with(&mut fixture("spawner"), &options).unwrap();
     let (_, eof) = after_marker(child.stdout.take().unwrap(), "spawned");
+    thread::sleep(Duration::from_secs(1));
     if let Err(error) = tree.request_stop() {
         // ERROR_INVALID_HANDLE: this process has no console to send on.
         assert_eq!(error.raw_os_error(), Some(6), "{error}");
@@ -567,19 +598,63 @@ fn ctrl_break_is_sent_only_when_chosen() {
         tree.close(&mut child).unwrap();
         return;
     }
-    let until = Instant::now() + LIMIT;
-    while tree
-        .wait_empty(&mut child, Duration::from_millis(200))
-        .unwrap()
-        != TreeState::Empty
-    {
-        assert!(Instant::now() < until, "Ctrl+Break did not stop the tree");
-        tree.request_stop().unwrap();
-    }
+    assert_eq!(
+        tree.wait_empty(&mut child, LIMIT).unwrap(),
+        TreeState::Empty,
+        "Ctrl+Break did not stop the tree"
+    );
     eof.recv_timeout(LIMIT)
         .expect("the grandchild kept the pipe open");
     // STATUS_CONTROL_C_EXIT, the exit of a process without a handler.
     assert_eq!(child.wait().unwrap().code(), Some(0xC000_013A_u32 as i32));
+}
+
+/// Once the child has exited, `request_stop` sends no Ctrl+Break: the
+/// group's ID is the child's PID. The grandchild, left in the group, would
+/// receive it and exit.
+#[cfg(windows)]
+#[test]
+fn ctrl_break_is_not_sent_after_the_child_exits() {
+    let options = Options::new().windows_ctrl_break(true);
+    let (mut child, mut tree) = child_tree::spawn_with(&mut fixture("spawner"), &options).unwrap();
+    let (line, _eof) = after_marker(child.stdout.take().unwrap(), "spawned");
+    let grandchild: u32 = line.split_whitespace().nth(1).unwrap().parse().unwrap();
+    // Let the grandchild reach the console, then end the child alone.
+    thread::sleep(Duration::from_secs(1));
+    kill_pid(child.id());
+    child.wait().unwrap();
+    if let Err(error) = tree.request_stop() {
+        assert_eq!(error.raw_os_error(), Some(6), "{error}");
+    }
+    drop(child);
+    let _ = tree.request_stop();
+    thread::sleep(Duration::from_millis(500));
+    assert!(
+        process_alive(grandchild),
+        "Ctrl+Break reached the group after the child exited"
+    );
+    tree.kill().unwrap();
+}
+
+/// Without a console, `stop` skips the Ctrl+Break it cannot send and kills
+/// at once instead of waiting for the grace period.
+#[cfg(windows)]
+#[test]
+fn stop_kills_at_once_when_ctrl_break_cannot_be_sent() {
+    use std::os::windows::process::CommandExt;
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    let mut stopper = fixture("detached_stopper");
+    stopper.creation_flags(DETACHED_PROCESS);
+    let output = stopper.output().unwrap();
+    let text = String::from_utf8_lossy(&output.stdout);
+    let line = text
+        .lines()
+        .find_map(|line| line.find("stopped ").map(|at| &line[at..]))
+        .unwrap_or_else(|| panic!("no report: {text}"));
+    assert!(line.contains("request_failed=true"), "{line}");
+    assert!(line.contains("forced=true"), "{line}");
+    let ms: u64 = line.rsplit("ms=").next().unwrap().trim().parse().unwrap();
+    assert!(ms < 10_000, "{line}");
 }
 
 #[cfg(windows)]

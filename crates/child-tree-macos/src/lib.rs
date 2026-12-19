@@ -191,25 +191,26 @@ pub fn wait_exit(pid: i32, limit: Duration) -> io::Result<bool> {
     // by the OwnedFd. kevent reads one change and writes at most one event
     // into a buffer of the ABI size and alignment from libc, which is read
     // only when kevent reports it written; the timeout outlives the call.
-    let (written, event) = unsafe {
+    // The error of a failed kevent is read before the queue is closed, which
+    // could overwrite errno.
+    let result = unsafe {
         let queue = libc::kqueue();
         if queue < 0 {
             return Err(io::Error::last_os_error());
         }
         let _queue = OwnedFd::from_raw_fd(queue);
-        let written = libc::kevent(queue, &change, 1, event.as_mut_ptr(), 1, &timeout);
-        match written {
-            1 => (1, Some(event.assume_init())),
-            written => (written, None),
+        match libc::kevent(queue, &change, 1, event.as_mut_ptr(), 1, &timeout) {
+            0 => Ok(None),
+            1 => Ok(Some(event.assume_init())),
+            _ => Err(io::Error::last_os_error()),
         }
     };
-    match (written, event) {
-        (0, _) => Ok(false),
-        (1, Some(event)) if event.flags & libc::EV_ERROR == 0 => Ok(true),
+    match result? {
+        None => Ok(false),
+        Some(event) if event.flags & libc::EV_ERROR == 0 => Ok(true),
         // The process exited and is a zombie, which accepts no new filter.
-        (1, Some(event)) if event.data == libc::ESRCH as isize => Ok(true),
-        (1, Some(event)) => Err(io::Error::from_raw_os_error(event.data as i32)),
-        _ => Err(io::Error::last_os_error()),
+        Some(event) if event.data == libc::ESRCH as isize => Ok(true),
+        Some(event) => Err(io::Error::from_raw_os_error(event.data as i32)),
     }
 }
 
