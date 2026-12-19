@@ -250,7 +250,7 @@ pub struct Stopped {
 /// processes. Dropping the error drops the tree, which kills them.
 #[derive(Debug)]
 pub struct DetachError {
-    tree: Tree,
+    tree: Box<Tree>,
     error: io::Error,
 }
 
@@ -262,7 +262,7 @@ impl DetachError {
 
     /// The tree, unchanged, to close or retry.
     pub fn into_tree(self) -> Tree {
-        self.tree
+        *self.tree
     }
 
     /// The error from the OS; the tree is dropped, which kills it.
@@ -615,7 +615,10 @@ impl Tree {
     pub fn detach(mut self) -> Result<(), DetachError> {
         match self.inner.detach() {
             Ok(()) => Ok(()),
-            Err(error) => Err(DetachError { tree: self, error }),
+            Err(error) => Err(DetachError {
+                tree: Box::new(self),
+                error,
+            }),
         }
     }
 
