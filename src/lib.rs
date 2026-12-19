@@ -34,6 +34,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(feature = "tokio")]
+pub mod tokio;
+
 #[cfg(target_os = "linux")]
 mod linux_sys;
 #[cfg(unix)]
@@ -246,22 +249,22 @@ pub struct Stopped {
     pub killed: Option<u32>,
 }
 
-/// Why [`Tree::detach`] failed, with the tree, which still holds its
-/// processes. Dropping the error drops the tree, which kills them.
+/// Why [`Tree::detach`] (or `tokio::Tree::detach`) failed, with the tree,
+/// which still holds its processes. Dropping the error drops the tree, which kills them.
 #[derive(Debug)]
-pub struct DetachError {
-    tree: Box<Tree>,
+pub struct DetachError<T = Tree> {
+    tree: Box<T>,
     error: io::Error,
 }
 
-impl DetachError {
+impl<T> DetachError<T> {
     /// The error from the OS.
     pub fn error(&self) -> &io::Error {
         &self.error
     }
 
     /// The tree, unchanged, to close or retry.
-    pub fn into_tree(self) -> Tree {
+    pub fn into_tree(self) -> T {
         *self.tree
     }
 
@@ -271,13 +274,13 @@ impl DetachError {
     }
 }
 
-impl std::fmt::Display for DetachError {
+impl<T> std::fmt::Display for DetachError<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "cannot detach the tree: {}", self.error)
     }
 }
 
-impl std::error::Error for DetachError {
+impl<T: std::fmt::Debug> std::error::Error for DetachError<T> {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         Some(&self.error)
     }
@@ -369,30 +372,6 @@ pub fn spawn_with(command: &mut Command, options: &Options) -> io::Result<(Child
     ))
 }
 
-/// [`spawn`] for a tokio command.
-#[cfg(feature = "tokio")]
-pub fn spawn_tokio(
-    command: &mut tokio::process::Command,
-) -> io::Result<(tokio::process::Child, Tree)> {
-    spawn_tokio_with(command, &Options::default())
-}
-
-/// [`spawn_with`] for a tokio command.
-#[cfg(feature = "tokio")]
-pub fn spawn_tokio_with(
-    command: &mut tokio::process::Command,
-    options: &Options,
-) -> io::Result<(tokio::process::Child, Tree)> {
-    let (child, inner) = sys::spawn_tokio(command, options)?;
-    Ok((
-        child,
-        Tree {
-            inner,
-            drain_limit: options.drain_limit,
-        },
-    ))
-}
-
 impl Tree {
     /// What this tree guarantees.
     pub fn containment(&self) -> Containment {
@@ -426,14 +405,6 @@ impl Tree {
     /// leader does not keep the tree alive. Its status stays in `child` for
     /// a later `wait`.
     pub fn state(&mut self, child: &mut Child) -> io::Result<TreeState> {
-        self.state_of(child)
-    }
-
-    /// [`Tree::state`] for a tokio child. A child that tokio has already
-    /// reaped no longer reports its PID and is accepted as the leader without
-    /// a check, so passing the wrong reaped child goes undetected.
-    #[cfg(feature = "tokio")]
-    pub fn state_tokio(&mut self, child: &mut ::tokio::process::Child) -> io::Result<TreeState> {
         self.state_of(child)
     }
 
@@ -532,54 +503,6 @@ impl Tree {
         Ok(stopped)
     }
 
-    /// [`Tree::stop`] for a tokio child, waiting without blocking the runtime.
-    #[cfg(feature = "tokio")]
-    pub async fn stop_async(
-        &mut self,
-        child: &mut ::tokio::process::Child,
-        grace: Duration,
-    ) -> io::Result<Stopped> {
-        self.check_leader(child.id())?;
-        let mut stopped = Stopped {
-            forced: false,
-            status: None,
-            observed: self.inner.count(),
-            killed: None,
-        };
-        self.request_stop()?;
-        if self
-            .settle_tokio(child, Instant::now().checked_add(grace))
-            .await?
-            == TreeState::Running
-        {
-            stopped.forced = true;
-            stopped.killed = self.inner.count();
-            self.kill()?;
-            let deadline = Instant::now().checked_add(self.drain_limit);
-            if self.settle_tokio(child, deadline).await? == TreeState::Running {
-                return Err(drain_timeout());
-            }
-        }
-        stopped.status = child.try_wait()?;
-        Ok(stopped)
-    }
-
-    #[cfg(feature = "tokio")]
-    async fn settle_tokio(
-        &mut self,
-        child: &mut ::tokio::process::Child,
-        deadline: Option<Instant>,
-    ) -> io::Result<TreeState> {
-        let mut poll = Poll::new();
-        loop {
-            let state = self.state_of(child)?;
-            match pause(&mut poll, deadline) {
-                Some(wait) if !state.is_settled() => ::tokio::time::sleep(wait).await,
-                _ => return Ok(state),
-            }
-        }
-    }
-
     /// Kill what is left of the tree and wait up to [`Options::drain_limit`]
     /// for it to settle, then release what holds it. Fails with `TimedOut`
     /// if the tree does not settle in time.
@@ -620,19 +543,6 @@ impl Tree {
                 error,
             }),
         }
-    }
-
-    /// [`Tree::close`] for a tokio child.
-    #[cfg(feature = "tokio")]
-    pub async fn close_async(mut self, child: &mut ::tokio::process::Child) -> io::Result<()> {
-        self.check_leader(child.id())?;
-        self.kill()?;
-        let deadline = Instant::now().checked_add(self.drain_limit);
-        if self.settle_tokio(child, deadline).await? == TreeState::Running {
-            return Err(drain_timeout());
-        }
-        self.inner.finish();
-        Ok(())
     }
 
     /// `pid` is the PID the caller's child reports, `None` once reaped.

@@ -179,11 +179,11 @@ fn stop_with_an_unbounded_grace_waits_for_the_tree() {
 async fn stop_async_with_an_unbounded_grace_waits_for_the_tree() {
     let mut command = tokio::process::Command::from(fixture("until_stdin_closes"));
     command.stdin(Stdio::piped());
-    let (mut child, mut tree) = child_tree::spawn_tokio(&mut command).unwrap();
+    let (mut child, mut tree) = child_tree::tokio::spawn(&mut command).unwrap();
     drop(child.stdin.take());
-    let stopped = tree.stop_async(&mut child, Duration::MAX).await.unwrap();
+    let stopped = tree.stop(&mut child, Duration::MAX).await.unwrap();
     assert!(!stopped.forced);
-    assert_eq!(tree.state_tokio(&mut child).unwrap(), TreeState::Empty);
+    assert_eq!(tree.state(&mut child).unwrap(), TreeState::Empty);
 }
 
 /// A tree that outlives the grace period is forced.
@@ -284,7 +284,7 @@ fn process_group_does_not_stop_an_escaped_grandchild() {
 #[tokio::test(flavor = "current_thread")]
 async fn tokio_entries_stop_the_tree() {
     let mut command = tokio::process::Command::from(fixture("spawner"));
-    let (mut child, mut tree) = child_tree::spawn_tokio(&mut command).unwrap();
+    let (mut child, mut tree) = child_tree::tokio::spawn(&mut command).unwrap();
     let stdout = child.stdout.take().unwrap();
     let mut lines = tokio::io::BufReader::new(stdout);
     let mut line = String::new();
@@ -297,14 +297,14 @@ async fn tokio_entries_stop_the_tree() {
                 > 0
         );
     }
-    assert_eq!(tree.state_tokio(&mut child).unwrap(), TreeState::Running);
+    assert_eq!(tree.state(&mut child).unwrap(), TreeState::Running);
     let stopped = tree
-        .stop_async(&mut child, Duration::from_millis(200))
+        .stop(&mut child, Duration::from_millis(200))
         .await
         .unwrap();
     assert!(stopped.status.is_some());
-    assert_eq!(tree.state_tokio(&mut child).unwrap(), TreeState::Empty);
-    tree.close_async(&mut child).await.unwrap();
+    assert_eq!(tree.state(&mut child).unwrap(), TreeState::Empty);
+    tree.close(&mut child).await.unwrap();
 }
 
 /// Extra Windows creation flags are added to child-tree's own flags, not
@@ -518,6 +518,8 @@ fn tree_is_send_and_sync() {
     fn check<T: Send + Sync>() {}
     check::<Tree>();
     check::<child_tree::DetachError>();
+    #[cfg(feature = "tokio")]
+    check::<child_tree::tokio::Tree>();
 }
 
 #[cfg(unix)]
@@ -548,4 +550,63 @@ fn kill_pid(pid: u32) {
     let _ = Command::new("taskkill")
         .args(["/F", "/PID", &pid.to_string()])
         .output();
+}
+
+/// The tokio `wait_timeout` waits for the leader alone, and `detach` leaves
+/// the rest running; `wait_empty` returns at its limit without killing.
+#[cfg(feature = "tokio")]
+#[tokio::test(flavor = "current_thread")]
+async fn tokio_tree_has_the_same_steps() {
+    let mut command = tokio::process::Command::from(fixture("spawn_and_exit"));
+    let (mut child, mut tree) = child_tree::tokio::spawn(&mut command).unwrap();
+    let mut stdout = tokio::io::BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    while !line.contains("spawned") {
+        line.clear();
+        assert!(
+            tokio::io::AsyncBufReadExt::read_line(&mut stdout, &mut line)
+                .await
+                .unwrap()
+                > 0
+        );
+    }
+    let status = tree.wait_timeout(&mut child, LIMIT).await.unwrap();
+    assert!(status.is_some_and(|status| status.success()));
+    assert_eq!(
+        tree.wait_empty(&mut child, Duration::from_millis(100))
+            .await
+            .unwrap(),
+        TreeState::Running
+    );
+    tree.request_stop().unwrap();
+    tree.kill().unwrap();
+    assert_eq!(
+        tree.wait_empty(&mut child, LIMIT).await.unwrap(),
+        TreeState::Empty
+    );
+    let (mut sleeper, sleeper_tree) =
+        child_tree::tokio::spawn(&mut tokio::process::Command::from(fixture("sleeper"))).unwrap();
+    sleeper_tree.detach().unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_millis(200), sleeper.wait())
+            .await
+            .ok(),
+        None,
+        "the detached sleeper was stopped"
+    );
+    sleeper.kill().await.unwrap();
+}
+
+/// The tokio `wait_timeout` returns `None` at its limit and kills nothing.
+#[cfg(feature = "tokio")]
+#[tokio::test(flavor = "current_thread")]
+async fn tokio_wait_timeout_returns_none_at_the_limit() {
+    let mut command = tokio::process::Command::from(fixture("sleeper"));
+    let (mut child, mut tree) = child_tree::tokio::spawn(&mut command).unwrap();
+    let limit = Duration::from_millis(200);
+    let started = Instant::now();
+    assert_eq!(tree.wait_timeout(&mut child, limit).await.unwrap(), None);
+    assert!(started.elapsed() >= limit);
+    assert_eq!(tree.state(&mut child).unwrap(), TreeState::Running);
+    tree.close(&mut child).await.unwrap();
 }
