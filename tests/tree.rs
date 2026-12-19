@@ -554,8 +554,11 @@ fn ctrl_break_is_sent_only_when_chosen() {
     );
     tree.close(&mut child).unwrap();
 
+    // The spawner and its grandchild share the group; both get the event
+    // once they run.
     let options = Options::new().windows_ctrl_break(true);
-    let (mut child, mut tree) = child_tree::spawn_with(&mut fixture("sleeper"), &options).unwrap();
+    let (mut child, mut tree) = child_tree::spawn_with(&mut fixture("spawner"), &options).unwrap();
+    let (_, eof) = after_marker(child.stdout.take().unwrap(), "spawned");
     if let Err(error) = tree.request_stop() {
         // ERROR_INVALID_HANDLE: this process has no console to send on.
         assert_eq!(error.raw_os_error(), Some(6), "{error}");
@@ -567,6 +570,8 @@ fn ctrl_break_is_sent_only_when_chosen() {
         tree.wait_empty(&mut child, LIMIT).unwrap(),
         TreeState::Empty
     );
+    eof.recv_timeout(LIMIT)
+        .expect("the grandchild kept the pipe open");
     // STATUS_CONTROL_C_EXIT, the exit of a process without a handler.
     assert_eq!(child.wait().unwrap().code(), Some(0xC000_013A_u32 as i32));
 }
