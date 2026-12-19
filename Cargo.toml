@@ -33,9 +33,9 @@ features = ["std", "process", "fs", "system", "event"]
 version = "1"
 
 [target."cfg(windows)".dependencies.child-tree-windows]
-path = "child-tree-windows"
+path = "crates/child-tree-windows"
 version = "0.1.1"
 
 [workspace]
-members = ["child-tree-windows", "child-tree-macos"]
+members = ["crates/child-tree-windows", "crates/child-tree-macos"]
 resolver = "3"

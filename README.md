@@ -243,8 +243,8 @@ an A/A run; see the record.
 | Crate | Use |
 | --- | --- |
 | `child-tree` | the cross-platform tree; start here |
-| `child-tree-windows` | the Windows Job Object underneath, for callers that need the Job itself |
-| `child-tree-macos` | read-only macOS process observations (group members, start time, zombie state); a separate building block that `child-tree` itself does not use |
+| [`child-tree-windows`](crates/child-tree-windows) | the Windows Job Object underneath, for callers that need the Job itself |
+| [`child-tree-macos`](crates/child-tree-macos) | read-only macOS process observations (group members, start time, zombie state); a separate building block that `child-tree` itself does not use |
 
 `child-tree` itself has no `unsafe` code. The two OS crates keep `unsafe` in a
 few small functions, each a single block around one system call.
