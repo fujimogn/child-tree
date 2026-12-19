@@ -1,8 +1,9 @@
 name: CI
 
+# Branches of this repository run on push; pull requests run only from forks,
+# so that a branch with an open pull request is not tested twice.
 on:
   push:
-    branches: [main]
   pull_request:
 
 permissions:
@@ -18,6 +19,7 @@ env:
 
 jobs:
   test:
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository
     name: test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
@@ -33,6 +35,7 @@ jobs:
       - run: cargo test --workspace --all-features
 
   msrv:
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository
     name: msrv (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
@@ -45,6 +48,7 @@ jobs:
       - run: cargo +1.88 check --workspace --all-features
 
   package:
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
