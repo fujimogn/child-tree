@@ -72,7 +72,7 @@ fn main() -> std::io::Result<()> {
     let (mut child, mut tree) = child_tree::spawn(&mut Command::new("installer"))?;
     match tree.wait_timeout(&mut child, Duration::from_secs(60))? {
         // Done: leave the services it started running, as std does.
-        Some(status) if status.success() => tree.detach().map_err(|error| error.into_error())?,
+        Some(status) if status.success() => tree.detach()?,
         // Failed or out of time: stop everything it started.
         _ => tree.close(&mut child)?,
     }
@@ -118,7 +118,7 @@ code that needs a guarantee can check it instead of assuming it.
 | Descendant that calls `setsid` / `setpgid` | stopped | stopped, except one that left the group and either lost its parent before the move or moved itself out of the tree's cgroups ([spawn race](#the-spawn-race)) | **not** stopped |
 | Owner process crashes | descendants stop | descendants remain until `linux::sweep_stale_cgroups` | descendants remain |
 | Polite stop (`request_stop`, first step of `stop`) | none: ask the child first (close stdin, send a message) | `SIGTERM` to every member and to the group | `SIGTERM` to the group |
-| After `detach` | the processes stay in the Job, which no longer kills them on close | the members move back to your cgroup and the tree's cgroup is removed; if that fails, `detach` returns the tree unchanged | nothing is sent |
+| After `detach` | the processes stay in the Job, which no longer kills them on close | the members move back to your cgroup and the tree's cgroup is removed; if that fails, `detach` returns the tree, and the members already moved are put back as far as the kernel allows | nothing is sent |
 | `TreeState::Unreaped` (only zombies left, reaped by a parent outside the tree) | never: a Job does not count exited processes | for a group member outside the cgroup | yes |
 | `Stopped::observed` and `killed` | counted | counted (cgroup members) | counted |
 | `Containment::escapes` | `All` | `AllExceptSpawnRace` | `NotStopped` |
