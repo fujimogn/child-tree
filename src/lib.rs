@@ -389,10 +389,11 @@ impl Options {
     /// process's console. A child started with `CREATE_NO_WINDOW`,
     /// `DETACHED_PROCESS` or `CREATE_NEW_CONSOLE` (see
     /// [`Options::windows_creation_flags`]) does not receive it, nor does a
-    /// descendant that starts a process group of its own, and the request
-    /// fails when this process has no console, as in a service. A process
-    /// without a handler for the event exits; one with a handler may ignore
-    /// it.
+    /// descendant that starts a process group of its own, nor a process
+    /// still starting, which is not on the console yet: send again to reach
+    /// it. The request fails when this process has no console, as in a
+    /// service. A process without a handler for the event exits; one with a
+    /// handler may ignore it.
     pub fn windows_ctrl_break(mut self, send: bool) -> Self {
         self.windows_ctrl_break = send;
         self

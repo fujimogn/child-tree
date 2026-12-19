@@ -372,8 +372,9 @@ fn wait_raw(process: RawHandle, limit: Duration) -> io::Result<bool> {
 /// process ID of a process started with [`NEW_PROCESS_GROUP`]. The event
 /// reaches only the members of that group attached to this process's
 /// console: a process started with `CREATE_NO_WINDOW`, `DETACHED_PROCESS` or
-/// `CREATE_NEW_CONSOLE`, or one that has started a group of its own, does
-/// not receive it. Fails when this process has no console. A process that
+/// `CREATE_NEW_CONSOLE`, one that has started a group of its own, or one
+/// still starting and not yet on the console does not receive it. Fails
+/// when this process has no console. A process that
 /// has no handler for the event exits, as with Ctrl+Break in a console;
 /// a handler may ignore it.
 #[allow(unsafe_code)]
