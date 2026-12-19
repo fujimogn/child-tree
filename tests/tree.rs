@@ -487,6 +487,9 @@ fn detach_leaves_the_rest_running_after_the_owner_exits() {
     let (line, _eof) = after_marker(owner.stdout.take().unwrap(), "detached");
     let grandchild: u32 = line.trim_start_matches("detached ").parse().unwrap();
     assert!(owner.wait().unwrap().success());
+    // A killed grandchild would be a zombie until init reaps it; give that a
+    // moment, so that only a running grandchild counts as alive.
+    thread::sleep(Duration::from_millis(500));
     // The grandchild left the owner's tree with its own: stop it by PID.
     let alive = process_alive(grandchild);
     kill_pid(grandchild);
