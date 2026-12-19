@@ -13,6 +13,7 @@ own.
   job; with the `tokio` feature, `adopt_tokio_child` and
   `contains_tokio_child` take a `tokio::process::Child`.
 - `wait_exit` waits with a limit for a process to exit, without reaping it.
+- `send_ctrl_break` sends Ctrl+Break to a console process group.
 
 The crate builds to nothing on other OSes. `unsafe` is limited to the system
 calls behind these functions.

@@ -26,6 +26,7 @@ const KILLED_EXIT_CODE: u32 = 1;
 pub(crate) struct Tree {
     leader: u32,
     job: Job,
+    ctrl_break: bool,
 }
 
 impl Tree {
@@ -45,7 +46,14 @@ pub(crate) fn spawn(command: &mut Command, options: &Options) -> io::Result<(Chi
         return Err(error.into());
     }
     let leader = child.id();
-    Ok((child, Tree { leader, job }))
+    Ok((
+        child,
+        Tree {
+            leader,
+            job,
+            ctrl_break: options.windows_ctrl_break,
+        },
+    ))
 }
 
 #[cfg(feature = "tokio")]
@@ -62,7 +70,14 @@ pub(crate) fn spawn_tokio(
     let leader = child
         .id()
         .ok_or_else(|| io::Error::other("the child exited before it could be held"))?;
-    Ok((child, Tree { leader, job }))
+    Ok((
+        child,
+        Tree {
+            leader,
+            job,
+            ctrl_break: options.windows_ctrl_break,
+        },
+    ))
 }
 
 impl Tree {
@@ -95,8 +110,12 @@ impl Tree {
         self.job.terminate(KILLED_EXIT_CODE)
     }
 
-    /// Windows has no polite stop signal; the caller asks the child itself.
+    /// Windows has no polite stop signal: Ctrl+Break to the leader's console
+    /// process group when the caller opted in, else nothing.
     pub(crate) fn request_stop(&mut self) -> io::Result<()> {
+        if self.ctrl_break {
+            child_tree_windows::send_ctrl_break(self.leader)?;
+        }
         Ok(())
     }
 

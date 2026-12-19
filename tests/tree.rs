@@ -539,6 +539,38 @@ fn kill_pid(pid: u32) {
     let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
 }
 
+/// With `windows_ctrl_break`, `request_stop` sends Ctrl+Break to the
+/// child's group, which ends a child without a handler; without it the
+/// request does nothing. A test process without a console cannot send it.
+#[cfg(windows)]
+#[test]
+fn ctrl_break_is_sent_only_when_chosen() {
+    let (mut child, mut tree) = child_tree::spawn(&mut fixture("sleeper")).unwrap();
+    tree.request_stop().unwrap();
+    assert_eq!(
+        tree.wait_empty(&mut child, Duration::from_millis(300))
+            .unwrap(),
+        TreeState::Running
+    );
+    tree.close(&mut child).unwrap();
+
+    let options = Options::new().windows_ctrl_break(true);
+    let (mut child, mut tree) = child_tree::spawn_with(&mut fixture("sleeper"), &options).unwrap();
+    if let Err(error) = tree.request_stop() {
+        // ERROR_INVALID_HANDLE: this process has no console to send on.
+        assert_eq!(error.raw_os_error(), Some(6), "{error}");
+        eprintln!("skipped: no console ({error})");
+        tree.close(&mut child).unwrap();
+        return;
+    }
+    assert_eq!(
+        tree.wait_empty(&mut child, LIMIT).unwrap(),
+        TreeState::Empty
+    );
+    // STATUS_CONTROL_C_EXIT, the exit of a process without a handler.
+    assert_eq!(child.wait().unwrap().code(), Some(0xC000_013A_u32 as i32));
+}
+
 #[cfg(windows)]
 fn process_alive(pid: u32) -> bool {
     let output = Command::new("tasklist")

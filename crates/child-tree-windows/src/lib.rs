@@ -18,6 +18,7 @@ use std::{
 use windows_sys::Win32::{
     Foundation::{HANDLE, NTSTATUS, STATUS_NO_MORE_ENTRIES, WAIT_OBJECT_0, WAIT_TIMEOUT},
     System::{
+        Console::{CTRL_BREAK_EVENT, GenerateConsoleCtrlEvent},
         JobObjects::{
             AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob,
             JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
@@ -365,4 +366,25 @@ fn wait_raw(process: RawHandle, limit: Duration) -> io::Result<bool> {
         WAIT_TIMEOUT => Ok(false),
         _ => Err(io::Error::last_os_error()),
     }
+}
+
+/// Send `CTRL_BREAK_EVENT` to the console process group `process_group`, the
+/// process ID of a process started with [`NEW_PROCESS_GROUP`]. The event
+/// reaches only the members of that group attached to this process's
+/// console: a process started with `CREATE_NO_WINDOW`, `DETACHED_PROCESS` or
+/// `CREATE_NEW_CONSOLE`, or one that has started a group of its own, does
+/// not receive it. Fails when this process has no console. A process that
+/// has no handler for the event exits, as with Ctrl+Break in a console;
+/// a handler may ignore it.
+#[allow(unsafe_code)]
+pub fn send_ctrl_break(process_group: u32) -> io::Result<()> {
+    if process_group == 0 {
+        // 0 names every process on this console, this one included.
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    // SAFETY: the call takes two integers and touches no memory of ours.
+    if unsafe { GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, process_group) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
