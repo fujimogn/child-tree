@@ -113,9 +113,12 @@ impl Tree {
         let mut poll = Poll::new();
         loop {
             let state = self.inner.state_of(child)?;
+            if state.is_settled() {
+                return Ok(state);
+            }
             match pause(&mut poll, deadline) {
-                Some(wait) if !state.is_settled() => ::tokio::time::sleep(wait).await,
-                _ => return Ok(state),
+                Some(wait) => ::tokio::time::sleep(wait).await,
+                None => return Ok(state),
             }
         }
     }
