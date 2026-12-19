@@ -583,12 +583,14 @@ fn ctrl_break_is_sent_only_when_chosen() {
     );
     tree.close(&mut child).unwrap();
 
-    // The spawner and its grandchild share the group. The grandchild may
-    // still be starting when the spawner reports, and a process not yet on
-    // the console misses the event, so it is sent until the tree empties.
+    // The spawner and its grandchild share the group. A process still
+    // starting is not on the console yet and misses the event, and once the
+    // spawner has exited nothing more is sent, so the grandchild is given
+    // time to start first.
     let options = Options::new().windows_ctrl_break(true);
     let (mut child, mut tree) = child_tree::spawn_with(&mut fixture("spawner"), &options).unwrap();
     let (_, eof) = after_marker(child.stdout.take().unwrap(), "spawned");
+    thread::sleep(Duration::from_secs(1));
     if let Err(error) = tree.request_stop() {
         // ERROR_INVALID_HANDLE: this process has no console to send on.
         assert_eq!(error.raw_os_error(), Some(6), "{error}");
@@ -596,15 +598,11 @@ fn ctrl_break_is_sent_only_when_chosen() {
         tree.close(&mut child).unwrap();
         return;
     }
-    let until = Instant::now() + LIMIT;
-    while tree
-        .wait_empty(&mut child, Duration::from_millis(200))
-        .unwrap()
-        != TreeState::Empty
-    {
-        assert!(Instant::now() < until, "Ctrl+Break did not stop the tree");
-        tree.request_stop().unwrap();
-    }
+    assert_eq!(
+        tree.wait_empty(&mut child, LIMIT).unwrap(),
+        TreeState::Empty,
+        "Ctrl+Break did not stop the tree"
+    );
     eof.recv_timeout(LIMIT)
         .expect("the grandchild kept the pipe open");
     // STATUS_CONTROL_C_EXIT, the exit of a process without a handler.
