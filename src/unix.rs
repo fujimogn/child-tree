@@ -224,6 +224,12 @@ impl Tree {
         self.signal(Signal::TERM)
     }
 
+    /// What the group was settled as, for tests.
+    #[cfg(test)]
+    pub(crate) fn settled(&self) -> Option<TreeState> {
+        self.settled
+    }
+
     /// The state of the tree once its leader has been reaped.
     pub(crate) fn state(&mut self) -> io::Result<TreeState> {
         self.refresh_ledger();

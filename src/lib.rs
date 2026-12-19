@@ -427,6 +427,11 @@ impl Tree {
         let mut poll = Poll::new();
         loop {
             if let Some(status) = child.try_wait()? {
+                // The leader is reaped now, and its PID, the group's ID, may
+                // be reused once the group empties. Look at the group while
+                // the leader's exit is fresh, so that a group already empty
+                // is settled and never signalled again.
+                self.inner.state()?;
                 return Ok(Some(status));
             }
             let Some(wait) = pause(&mut poll, deadline) else {
@@ -617,6 +622,21 @@ fn drain_timeout() -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Once `wait_timeout` has reaped a leader that was alone, the group is
+    /// settled, so a later `kill` cannot reach a reused group ID.
+    #[cfg(unix)]
+    #[test]
+    fn wait_timeout_settles_an_emptied_group() {
+        let options = Options::new().cgroup(linux::CgroupPolicy::Off);
+        let (mut child, mut tree) =
+            spawn_with(Command::new("/bin/sh").args(["-c", "exit 0"]), &options).unwrap();
+        let status = tree
+            .wait_timeout(&mut child, Duration::from_secs(20))
+            .unwrap();
+        assert!(status.is_some());
+        assert_eq!(tree.inner.settled(), Some(TreeState::Empty));
+    }
 
     /// The drain limit defaults to 5 seconds and reaches the tree that
     /// `spawn_with` returns, where `stop` and `close` read it.
