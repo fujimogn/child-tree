@@ -34,6 +34,22 @@ jobs:
       - run: cargo test --workspace
       - run: cargo test --workspace --all-features
 
+  # The cgroup scenarios, inside a scope where systemd delegates a cgroup.
+  cgroup:
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install stable --profile minimal
+      - run: cargo test --workspace --all-features --no-run
+      - run: >-
+          sudo systemd-run --scope --quiet -p Delegate=yes
+          --uid="$(id -u)" --gid="$(id -g)"
+          --setenv=PATH="$PATH" --setenv=HOME="$HOME" --setenv=CHILD_TREE_TEST_CGROUP=1
+          --setenv=CARGO_TERM_COLOR=always --setenv=RUSTFLAGS="$RUSTFLAGS"
+          --working-directory="$PWD"
+          cargo test --workspace --all-features -- --include-ignored
+
   msrv:
     if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository
     name: msrv (${{ matrix.os }})
