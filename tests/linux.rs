@@ -425,3 +425,37 @@ fn cgroup_tree_reads_nested_cgroups() {
     );
     assert_ne!(state(u32::try_from(member).unwrap()), Some('S'));
 }
+
+/// `detach` moves the members back to this process's cgroup and removes
+/// the tree's, so a sweep finds nothing and kills nothing.
+#[test]
+#[ignore = "needs a delegated cgroup: CHILD_TREE_TEST_CGROUP=1 cargo test -- --include-ignored"]
+fn detach_hands_the_members_back_to_the_owners_cgroup() {
+    require_cgroup();
+    let _sweep = sweep_lock();
+    let mut command = Command::new("/bin/sh");
+    command
+        .args(["-c", "sleep 3600 & echo ready; wait"])
+        .stdout(Stdio::piped());
+    let (mut child, tree) = child_tree::spawn(&mut command).unwrap();
+    let _ready = after_marker(child.stdout.take().unwrap(), "ready");
+    let path = tree.cgroup_path().unwrap().to_owned();
+    let members: Vec<i32> = std::fs::read_to_string(path.join("cgroup.procs"))
+        .unwrap()
+        .lines()
+        .map(|line| line.parse().unwrap())
+        .collect();
+    assert_eq!(members.len(), 2, "{members:?}");
+    tree.detach().unwrap();
+    assert!(!path.exists(), "the tree's cgroup was left");
+    let own = std::fs::read_to_string(own_cgroup().join("cgroup.procs")).unwrap();
+    for pid in &members {
+        assert!(own.lines().any(|line| line == pid.to_string()), "{pid}");
+    }
+    linux::sweep_stale_cgroups().unwrap();
+    thread::sleep(Duration::from_millis(100));
+    assert_eq!(child.try_wait().unwrap(), None, "the leader was stopped");
+    let group = rustix::process::Pid::from_raw(i32::try_from(child.id()).unwrap()).unwrap();
+    rustix::process::kill_process_group(group, rustix::process::Signal::KILL).unwrap();
+    child.wait().unwrap();
+}
