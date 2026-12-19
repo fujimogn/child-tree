@@ -19,7 +19,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use child_tree::{Backend, Escapes, FallbackReason, Options, Tree, linux};
+use child_tree::{Backend, Escapes, FallbackReason, Options, Tree, TreeState, linux};
 use rustix::process::{Pid, PidfdFlags, WaitId, WaitIdOptions, pidfd_open, waitid};
 
 const ROLE: &str = "CHILD_TREE_ROLE";
@@ -114,7 +114,7 @@ fn after_marker(stdout: ChildStdout, marker: &str) -> (String, mpsc::Receiver<()
 
 fn wait_empty(tree: &mut Tree, child: &mut Child) {
     let until = Instant::now() + LIMIT;
-    while !tree.is_empty(child).unwrap() {
+    while tree.state(child).unwrap() == TreeState::Running {
         assert!(Instant::now() < until, "tree did not empty");
         thread::sleep(Duration::from_millis(5));
     }

@@ -12,7 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use child_tree::{Backend, Escapes, Options, Tree};
+use child_tree::{Backend, Escapes, Options, Tree, TreeState};
 
 const ROLE: &str = "CHILD_TREE_ROLE";
 const LIMIT: Duration = Duration::from_secs(20);
@@ -99,7 +99,7 @@ fn after_marker(stdout: ChildStdout, marker: &str) -> (String, mpsc::Receiver<()
 
 fn wait_empty(tree: &mut Tree, child: &mut Child) {
     let until = Instant::now() + LIMIT;
-    while !tree.is_empty(child).unwrap() {
+    while tree.state(child).unwrap() == TreeState::Running {
         assert!(Instant::now() < until, "tree did not empty");
         thread::sleep(Duration::from_millis(5));
     }
@@ -111,7 +111,7 @@ fn wait_empty(tree: &mut Tree, child: &mut Child) {
 fn kill_reaches_grandchild() {
     let (mut child, mut tree) = child_tree::spawn(&mut fixture("spawner")).unwrap();
     let (_, eof) = after_marker(child.stdout.take().unwrap(), "spawned");
-    assert!(!tree.is_empty(&mut child).unwrap());
+    assert_eq!(tree.state(&mut child).unwrap(), TreeState::Running);
     tree.kill().unwrap();
     eof.recv_timeout(LIMIT)
         .expect("grandchild kept the pipe open");
@@ -124,7 +124,7 @@ fn leader_exit_leaves_tree_nonempty_until_kill() {
     let (mut child, mut tree) = child_tree::spawn(&mut fixture("spawn_and_exit")).unwrap();
     let (_, eof) = after_marker(child.stdout.take().unwrap(), "spawned");
     child.wait().unwrap();
-    assert!(!tree.is_empty(&mut child).unwrap());
+    assert_eq!(tree.state(&mut child).unwrap(), TreeState::Running);
     tree.kill().unwrap();
     eof.recv_timeout(LIMIT)
         .expect("grandchild kept the pipe open");
@@ -142,7 +142,7 @@ fn stop_without_force_when_the_tree_exits() {
     assert!(!stopped.forced);
     // On Unix the polite request is SIGTERM, which may end the child first.
     assert!(stopped.status.is_some());
-    assert!(tree.is_empty(&mut child).unwrap());
+    assert_eq!(tree.state(&mut child).unwrap(), TreeState::Empty);
 }
 
 /// A grace of `Duration::MAX` waits without a limit instead of panicking.
@@ -154,7 +154,7 @@ fn stop_with_an_unbounded_grace_waits_for_the_tree() {
     drop(child.stdin.take());
     let stopped = tree.stop(&mut child, Duration::MAX).unwrap();
     assert!(!stopped.forced);
-    assert!(tree.is_empty(&mut child).unwrap());
+    assert_eq!(tree.state(&mut child).unwrap(), TreeState::Empty);
 }
 
 /// The tokio entry also takes `Duration::MAX` as an unbounded grace.
@@ -167,7 +167,7 @@ async fn stop_async_with_an_unbounded_grace_waits_for_the_tree() {
     drop(child.stdin.take());
     let stopped = tree.stop_async(&mut child, Duration::MAX).await.unwrap();
     assert!(!stopped.forced);
-    assert!(tree.is_empty_tokio(&mut child).unwrap());
+    assert_eq!(tree.state_tokio(&mut child).unwrap(), TreeState::Empty);
 }
 
 /// A tree that outlives the grace period is forced.
@@ -197,7 +197,7 @@ fn stop_forces_after_grace() {
     let stopped = tree.stop(&mut child, Duration::from_millis(200)).unwrap();
     assert!(stopped.forced);
     assert!(started.elapsed() >= Duration::from_millis(200));
-    assert!(tree.is_empty(&mut child).unwrap());
+    assert_eq!(tree.state(&mut child).unwrap(), TreeState::Empty);
 }
 
 /// Passing the `Child` of another tree is rejected.
@@ -205,7 +205,7 @@ fn stop_forces_after_grace() {
 fn another_trees_child_is_rejected() {
     let (mut first, mut first_tree) = child_tree::spawn(&mut fixture("sleeper")).unwrap();
     let (mut second, mut second_tree) = child_tree::spawn(&mut fixture("sleeper")).unwrap();
-    let error = first_tree.is_empty(&mut second).unwrap_err();
+    let error = first_tree.state(&mut second).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
     first_tree.kill().unwrap();
     second_tree.kill().unwrap();
@@ -281,13 +281,13 @@ async fn tokio_entries_stop_the_tree() {
                 > 0
         );
     }
-    assert!(!tree.is_empty_tokio(&mut child).unwrap());
+    assert_eq!(tree.state_tokio(&mut child).unwrap(), TreeState::Running);
     let stopped = tree
         .stop_async(&mut child, Duration::from_millis(200))
         .await
         .unwrap();
     assert!(stopped.status.is_some());
-    assert!(tree.is_empty_tokio(&mut child).unwrap());
+    assert_eq!(tree.state_tokio(&mut child).unwrap(), TreeState::Empty);
     tree.close_async(&mut child).await.unwrap();
 }
 
@@ -303,4 +303,53 @@ fn extra_creation_flags_are_kept() {
     eof.recv_timeout(LIMIT)
         .expect("grandchild kept the pipe open");
     wait_empty(&mut tree, &mut child);
+}
+
+/// A group left with only a zombie, whose parent is not in the tree, is
+/// reported as `Unreaped`, and `close` ends instead of timing out.
+#[cfg(unix)]
+#[test]
+fn a_group_of_zombies_is_unreaped_and_closes() {
+    use std::os::unix::process::CommandExt;
+    let options = Options::new().cgroup(child_tree::linux::CgroupPolicy::Off);
+    let (mut child, mut tree) = child_tree::spawn_with(&mut fixture("sleeper"), &options).unwrap();
+    // This test process spawns a member of the tree's group and does not
+    // reap it until the end, so it stays a zombie whose parent is outside.
+    let mut zombie = Command::new("/bin/sh")
+        .args(["-c", "exit 0"])
+        .process_group(i32::try_from(child.id()).unwrap())
+        .spawn()
+        .unwrap();
+    wait_for_exit_without_reaping(zombie.id());
+    tree.kill().unwrap();
+    child.wait().unwrap();
+    assert_eq!(tree.state(&mut child).unwrap(), TreeState::Unreaped);
+    let started = Instant::now();
+    tree.close(&mut child).unwrap();
+    assert!(started.elapsed() < Duration::from_secs(2));
+    zombie.wait().unwrap();
+}
+
+/// Waits until `pid`, a child of this process, has exited, leaving it
+/// unreaped.
+#[cfg(unix)]
+fn wait_for_exit_without_reaping(pid: u32) {
+    use rustix::process::{Pid, WaitId, WaitIdOptions, waitid};
+    let pid = Pid::from_raw(i32::try_from(pid).unwrap()).unwrap();
+    waitid(
+        WaitId::Pid(pid),
+        WaitIdOptions::EXITED | WaitIdOptions::NOWAIT,
+    )
+    .unwrap();
+}
+
+/// `stop` counts the leader and the grandchild on every OS.
+#[test]
+fn stop_counts_the_members() {
+    let (mut child, mut tree) = child_tree::spawn(&mut fixture("spawner")).unwrap();
+    let (_, eof) = after_marker(child.stdout.take().unwrap(), "spawned");
+    let stopped = tree.stop(&mut child, Duration::ZERO).unwrap();
+    assert!(stopped.observed.unwrap() >= 2, "{stopped:?}");
+    eof.recv_timeout(LIMIT)
+        .expect("grandchild kept the pipe open");
 }

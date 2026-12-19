@@ -176,6 +176,60 @@ pub mod linux {
     }
 }
 
+/// What is left of a tree, as [`Tree::state`] reports it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum TreeState {
+    /// The leader or another member is alive, or the leader has exited but
+    /// has not been reaped yet.
+    Running,
+    /// The leader has been reaped and no member is alive, but a member has
+    /// exited and waits to be reaped by its parent, which is not this
+    /// process. Nothing is left to stop; once this is reported the tree
+    /// sends no more signals and keeps reporting `Unreaped`, since the
+    /// group's ID may be reused after the zombies are reaped. Only the
+    /// process-group backend reports it: a Job Object and a cgroup do not
+    /// count exited processes.
+    Unreaped,
+    /// The leader has been reaped and nothing of the tree is left.
+    Empty,
+}
+
+impl TreeState {
+    /// True for `Unreaped` and `Empty`: no member of the tree is alive.
+    pub(crate) fn is_settled(self) -> bool {
+        !matches!(self, Self::Running)
+    }
+}
+
+/// The parts of a std or tokio child that a tree reads.
+trait Leader {
+    /// The PID the child reports; tokio reports `None` once it has reaped it.
+    fn pid(&self) -> Option<u32>;
+    fn try_wait(&mut self) -> io::Result<Option<ExitStatus>>;
+}
+
+impl Leader for Child {
+    fn pid(&self) -> Option<u32> {
+        Some(self.id())
+    }
+
+    fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+        Child::try_wait(self)
+    }
+}
+
+#[cfg(feature = "tokio")]
+impl Leader for ::tokio::process::Child {
+    fn pid(&self) -> Option<u32> {
+        self.id()
+    }
+
+    fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+        ::tokio::process::Child::try_wait(self)
+    }
+}
+
 /// The result of [`Tree::stop`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
@@ -283,24 +337,30 @@ impl Tree {
         self.inner.kill()
     }
 
-    /// True once the child has been reaped and no other process of the tree
-    /// is alive. `child` must be the child returned with this tree; it is
-    /// reaped here if it has exited, so that an unreaped leader does not keep
-    /// the tree alive. Its status stays in `child` for a later `wait`.
-    pub fn is_empty(&mut self, child: &mut Child) -> io::Result<bool> {
-        self.check_leader(Some(child.id()))?;
-        // The leader is checked first: a backend may count it as gone a
-        // moment before its exit can be reaped.
-        Ok(child.try_wait()?.is_some() && self.inner.is_empty()?)
+    /// What is left of the tree. `child` must be the child returned with
+    /// this tree; it is reaped here if it has exited, so that an unreaped
+    /// leader does not keep the tree alive. Its status stays in `child` for
+    /// a later `wait`.
+    pub fn state(&mut self, child: &mut Child) -> io::Result<TreeState> {
+        self.state_of(child)
     }
 
-    /// [`Tree::is_empty`] for a tokio child. A child that tokio has already
+    /// [`Tree::state`] for a tokio child. A child that tokio has already
     /// reaped no longer reports its PID and is accepted as the leader without
     /// a check, so passing the wrong reaped child goes undetected.
     #[cfg(feature = "tokio")]
-    pub fn is_empty_tokio(&mut self, child: &mut tokio::process::Child) -> io::Result<bool> {
-        self.check_leader(child.id())?;
-        Ok(child.try_wait()?.is_some() && self.inner.is_empty()?)
+    pub fn state_tokio(&mut self, child: &mut ::tokio::process::Child) -> io::Result<TreeState> {
+        self.state_of(child)
+    }
+
+    fn state_of(&mut self, child: &mut impl Leader) -> io::Result<TreeState> {
+        self.check_leader(child.pid())?;
+        // The leader is checked first: a backend may count it as gone a
+        // moment before its exit can be reaped.
+        if child.try_wait()?.is_none() {
+            return Ok(TreeState::Running);
+        }
+        self.inner.state()
     }
 
     /// Ask the tree to stop, wait up to `grace`, then kill what is left.
@@ -326,7 +386,7 @@ impl Tree {
             killed: None,
         };
         loop {
-            if self.is_empty(child)? {
+            if self.state(child)?.is_settled() {
                 stopped.status = child.try_wait()?;
                 return Ok(stopped);
             }
@@ -340,7 +400,7 @@ impl Tree {
         self.inner.kill()?;
         let deadline = Instant::now() + DRAIN_LIMIT;
         let mut poll = Poll::new();
-        while !self.is_empty(child)? {
+        while !self.state(child)?.is_settled() {
             if Instant::now() >= deadline {
                 return Err(drain_timeout());
             }
@@ -370,7 +430,7 @@ impl Tree {
             killed: None,
         };
         loop {
-            if self.is_empty_tokio(child)? {
+            if self.state_tokio(child)?.is_settled() {
                 stopped.status = child.try_wait()?;
                 return Ok(stopped);
             }
@@ -384,7 +444,7 @@ impl Tree {
         self.inner.kill()?;
         let deadline = Instant::now() + DRAIN_LIMIT;
         let mut poll = Poll::new();
-        while !self.is_empty_tokio(child)? {
+        while !self.state_tokio(child)?.is_settled() {
             if Instant::now() >= deadline {
                 return Err(drain_timeout());
             }
@@ -407,7 +467,7 @@ impl Tree {
             self.inner.wait_leader(DRAIN_LIMIT);
         }
         let mut poll = Poll::new();
-        while !self.is_empty(child)? {
+        while !self.state(child)?.is_settled() {
             if Instant::now() >= deadline {
                 return Err(drain_timeout());
             }
@@ -424,7 +484,7 @@ impl Tree {
         self.inner.kill()?;
         let deadline = Instant::now() + DRAIN_LIMIT;
         let mut poll = Poll::new();
-        while !self.is_empty_tokio(child)? {
+        while !self.state_tokio(child)?.is_settled() {
             if Instant::now() >= deadline {
                 return Err(drain_timeout());
             }

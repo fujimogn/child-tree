@@ -12,7 +12,7 @@ use std::{
 
 use child_tree_windows::{Job, NEW_PROCESS_GROUP, SPAWN_FLAGS};
 
-use crate::{Backend, Containment, Escapes, Options};
+use crate::{Backend, Containment, Escapes, Options, TreeState};
 
 /// child-tree's own flags plus the caller's extra flags.
 fn creation_flags(options: &Options) -> u32 {
@@ -91,8 +91,14 @@ impl Tree {
         Ok(())
     }
 
-    pub(crate) fn is_empty(&mut self) -> io::Result<bool> {
-        Ok(self.job.counts()?.active == 0)
+    /// A job does not count a process that has exited, so a tree never
+    /// reports `Unreaped`.
+    pub(crate) fn state(&mut self) -> io::Result<TreeState> {
+        Ok(if self.job.counts()?.active == 0 {
+            TreeState::Empty
+        } else {
+            TreeState::Running
+        })
     }
 
     pub(crate) fn count(&self) -> Option<u32> {
