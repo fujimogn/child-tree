@@ -8,6 +8,14 @@
 
 use std::{fs, path::Path};
 
+/// A file of the workspace, with line ends as in the repository whatever
+/// the checkout made of them.
+fn read(path: &str) -> String {
+    fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(path))
+        .unwrap_or_else(|error| panic!("{path}: {error}"))
+        .replace("\r\n", "\n")
+}
+
 /// One use of `unsafe`: the kind and the function it sits in.
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct Site {
@@ -26,8 +34,7 @@ fn site(kind: &'static str, function: &str) -> Site {
 /// introduces (`block`, `fn`, `extern`, `impl` or `trait`) and the name of
 /// the last `fn` seen before it (`-` before any), sorted.
 fn sites(path: &str) -> Vec<Site> {
-    let source = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(path))
-        .unwrap_or_else(|error| panic!("{path}: {error}"));
+    let source = read(path);
     let tokens = tokens(&source);
     let mut function = String::from("-");
     let mut found = Vec::new();
@@ -111,10 +118,9 @@ fn child_tree_has_no_unsafe_and_forbids_it() {
     ] {
         assert_eq!(sites(path), [], "{path}");
     }
-    let lib = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/lib.rs")).unwrap();
+    let lib = read("src/lib.rs");
     assert!(lib.contains("#![forbid(unsafe_code)]"));
-    let manifest =
-        fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml")).unwrap();
+    let manifest = read("Cargo.toml");
     assert!(manifest.contains("[lints.rust]\nunsafe_code = \"forbid\""));
 }
 
