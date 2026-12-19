@@ -19,12 +19,7 @@
 //! on again. [`Tree::close`] takes the tree, so cancelling it drops the tree,
 //! which kills what is left without waiting.
 
-use std::{
-    io,
-    path::Path,
-    process::ExitStatus,
-    time::{Duration, Instant},
-};
+use std::{io, path::Path, process::ExitStatus, time::Duration};
 
 use ::tokio::process::{Child, Command};
 
