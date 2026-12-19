@@ -2,6 +2,8 @@
 categories = ["os", "os::unix-apis", "os::windows-apis", "asynchronous"]
 description = "Own a child process and its descendants with one API on Windows, Linux and macOS"
 edition = "2024"
+# Reads the OS crates through the workspace; see the file.
+exclude = ["tests/unsafe_scope.rs"]
 keywords = ["process", "child", "kill", "job-object", "cgroup"]
 license = "MIT OR Apache-2.0"
 name = "child-tree"
