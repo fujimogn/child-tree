@@ -66,7 +66,7 @@ impl Poll {
 }
 
 /// The mechanism that holds a tree.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 #[non_exhaustive]
 pub enum Backend {
     /// A Windows Job Object that kills its processes when closed.
@@ -78,7 +78,7 @@ pub enum Backend {
 }
 
 /// Which descendants that try to leave the tree are still stopped.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 #[non_exhaustive]
 pub enum Escapes {
     /// A descendant that leaves the process group is not stopped.
@@ -96,7 +96,7 @@ pub enum Escapes {
 }
 
 /// What a tree guarantees, as decided when it was spawned.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 #[non_exhaustive]
 pub struct Containment {
     /// The mechanism in use.
@@ -110,7 +110,7 @@ pub struct Containment {
 }
 
 /// Why a Linux tree uses the process group instead of a cgroup.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 #[non_exhaustive]
 pub enum FallbackReason {
     /// [`linux::CgroupPolicy::Off`] was chosen.
@@ -176,7 +176,7 @@ pub mod linux {
 }
 
 /// What is left of a tree, as [`Tree::state`] reports it.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 #[non_exhaustive]
 pub enum TreeState {
     /// The leader or another member is alive, or the leader has exited but
@@ -186,9 +186,11 @@ pub enum TreeState {
     /// exited and waits to be reaped by its parent, which is not this
     /// process. Nothing is left to stop; once this is reported the tree
     /// sends no more signals and keeps reporting `Unreaped`, since the
-    /// group's ID may be reused after the zombies are reaped. Only the
-    /// process-group backend reports it: a Job Object and a cgroup do not
-    /// count exited processes.
+    /// group's ID may be reused after the zombies are reaped. Never on
+    /// Windows, where a Job Object does not count exited processes. On Unix
+    /// it comes from the process group: with a cgroup, which does not count
+    /// zombies either, a member of the group left outside the cgroup can
+    /// still be one.
     Unreaped,
     /// The leader has been reaped and nothing of the tree is left.
     Empty,
@@ -465,6 +467,11 @@ impl Tree {
         let mut poll = Poll::new();
         loop {
             if let Some(status) = child.try_wait()? {
+                // The leader is reaped now, and its PID, the group's ID, may
+                // be reused once the group empties. Look at the group while
+                // the leader's exit is fresh, so that a group already empty
+                // is settled and never signalled again.
+                self.inner.state()?;
                 return Ok(Some(status));
             }
             let Some(wait) = pause(&mut poll, deadline) else {
@@ -676,6 +683,21 @@ fn drain_timeout() -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Once `wait_timeout` has reaped a leader that was alone, the group is
+    /// settled, so a later `kill` cannot reach a reused group ID.
+    #[cfg(unix)]
+    #[test]
+    fn wait_timeout_settles_an_emptied_group() {
+        let options = Options::new().cgroup(linux::CgroupPolicy::Off);
+        let (mut child, mut tree) =
+            spawn_with(Command::new("/bin/sh").args(["-c", "exit 0"]), &options).unwrap();
+        let status = tree
+            .wait_timeout(&mut child, Duration::from_secs(20))
+            .unwrap();
+        assert!(status.is_some());
+        assert_eq!(tree.inner.settled(), Some(TreeState::Empty));
+    }
 
     /// The drain limit defaults to 5 seconds and reaches the tree that
     /// `spawn_with` returns, where `stop` and `close` read it.
