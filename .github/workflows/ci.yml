@@ -45,6 +45,10 @@ jobs:
       - run: >-
           sudo systemd-run --scope --quiet -p Delegate=yes
           --uid="$(id -u)" --gid="$(id -g)"
+          sh -c 'systemctl --version | head -1; cat /proc/self/cgroup; d=/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup); ls -ld $d $d/..; getfattr -d -m - $d $d/.. 2>&1; ls $d | head -30'
+      - run: >-
+          sudo systemd-run --scope --quiet -p Delegate=yes
+          --uid="$(id -u)" --gid="$(id -g)"
           --setenv=PATH="$PATH" --setenv=HOME="$HOME" --setenv=CHILD_TREE_TEST_CGROUP=1
           --setenv=CARGO_TERM_COLOR=always --setenv=RUSTFLAGS="$RUSTFLAGS"
           --working-directory="$PWD"
