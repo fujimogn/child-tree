@@ -587,11 +587,10 @@ async fn tokio_tree_has_the_same_steps() {
     let (mut sleeper, sleeper_tree) =
         child_tree::tokio::spawn(&mut tokio::process::Command::from(fixture("sleeper"))).unwrap();
     sleeper_tree.detach().unwrap();
-    assert_eq!(
+    assert!(
         tokio::time::timeout(Duration::from_millis(200), sleeper.wait())
             .await
-            .ok(),
-        None,
+            .is_err(),
         "the detached sleeper was stopped"
     );
     sleeper.kill().await.unwrap();
