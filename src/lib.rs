@@ -367,7 +367,7 @@ impl Options {
     /// too long to add to the clock, such as `Duration::MAX`, waits without
     /// a limit.
     pub fn drain_limit(mut self, limit: Duration) -> Self {
-        self.drain_limit.get() = limit;
+        self.drain_limit = limit;
         self
     }
 
