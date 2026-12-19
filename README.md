@@ -28,8 +28,13 @@ an engine that starts helpers leaves them running when you stop it, and they
 keep files, ports and pipes open. With child-tree, `stop`, `close` and drop
 reach the grandchildren too.
 
-![On Windows the child starts suspended, joins a Job and then runs. On Linux with a delegated cgroup it moves into its own cgroup and early forks are moved after it. Elsewhere it leads a new process group. Stopping closes the Job, kills the cgroup or signals the group](docs/assets/flow-light.svg#gh-light-mode-only)
-![On Windows the child starts suspended, joins a Job and then runs. On Linux with a delegated cgroup it moves into its own cgroup and early forks are moved after it. Elsewhere it leads a new process group. Stopping closes the Job, kills the cgroup or signals the group](docs/assets/flow-dark.svg#gh-dark-mode-only)
+<picture>
+
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/fujimogn/child-tree/v0.2.0/docs/assets/flow-dark.svg">
+
+  <img alt="On Windows the child starts suspended, joins a Job and then runs. On Linux with a delegated cgroup it moves into its own cgroup and early forks are moved after it. Elsewhere it leads a new process group. Stopping closes the Job, kills the cgroup or signals the group" src="https://raw.githubusercontent.com/fujimogn/child-tree/v0.2.0/docs/assets/flow-light.svg">
+
+</picture>
 
 In the [0.2.0 tests](docs/release/v0-2-0.md#verification) on Windows, Linux
 and macOS, grandchildren were stopped, and descendants that left the process
@@ -65,8 +70,13 @@ nothing, and `kill` kills at once. `wait_timeout` waits for the child alone;
 when it exits, its descendants may still run, and you choose what happens to
 them:
 
-![stop sends the polite request, waits up to grace, and if the tree still runs kills every member and waits up to the drain limit. After wait_timeout, a child that succeeded is detached and the rest runs on; one that failed or ran out of time is closed](docs/assets/steps-light.svg#gh-light-mode-only)
-![stop sends the polite request, waits up to grace, and if the tree still runs kills every member and waits up to the drain limit. After wait_timeout, a child that succeeded is detached and the rest runs on; one that failed or ran out of time is closed](docs/assets/steps-dark.svg#gh-dark-mode-only)
+<picture>
+
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/fujimogn/child-tree/v0.2.0/docs/assets/steps-dark.svg">
+
+  <img alt="stop sends the polite request, waits up to grace, and if the tree still runs kills every member and waits up to the drain limit. After wait_timeout, a child that succeeded is detached and the rest runs on; one that failed or ran out of time is closed" src="https://raw.githubusercontent.com/fujimogn/child-tree/v0.2.0/docs/assets/steps-light.svg">
+
+</picture>
 
 ```rust
 use std::{process::Command, time::Duration};
@@ -267,8 +277,13 @@ the runs differ, both are shown.
   spawn and close in 0.1.1 ran 99.6% fewer instructions than in 0.1.0
   (instruction counts with `perf stat`, not the wall times above):
 
-  ![Instructions for 200 spawns and closes with 4,555 processes: 27,659,138,594 in 0.1.0, 110,529,917 in 0.1.1](docs/assets/release/v0-1-1-spawn-4555-light.svg#gh-light-mode-only)
-  ![Instructions for 200 spawns and closes with 4,555 processes: 27,659,138,594 in 0.1.0, 110,529,917 in 0.1.1](docs/assets/release/v0-1-1-spawn-4555-dark.svg#gh-dark-mode-only)
+  <picture>
+
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/fujimogn/child-tree/v0.2.0/docs/assets/release/v0-1-1-spawn-4555-dark.svg">
+
+    <img alt="Instructions for 200 spawns and closes with 4,555 processes: 27,659,138,594 in 0.1.0, 110,529,917 in 0.1.1" src="https://raw.githubusercontent.com/fujimogn/child-tree/v0.2.0/docs/assets/release/v0-1-1-spawn-4555-light.svg">
+
+  </picture>
 
   The record is in
   [docs/measurements/linux-cgroup-spawn.md](docs/measurements/linux-cgroup-spawn.md).
