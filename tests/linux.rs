@@ -436,8 +436,19 @@ fn detach_hands_the_members_back_to_the_owners_cgroup() {
     let mut command = Command::new("/bin/sh");
     command
         .args(["-c", "sleep 3600 & echo ready; wait"])
-        .stdout(Stdio::piped());
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
     let (mut child, tree) = child_tree::spawn(&mut command).unwrap();
+    // The detached group is no longer the tree's: stop it here even when an
+    // assertion fails.
+    struct Group(rustix::process::Pid);
+    impl Drop for Group {
+        fn drop(&mut self) {
+            let _ = rustix::process::kill_process_group(self.0, rustix::process::Signal::KILL);
+        }
+    }
+    let group = rustix::process::Pid::from_raw(i32::try_from(child.id()).unwrap()).unwrap();
+    let _group = Group(group);
     let _ready = after_marker(child.stdout.take().unwrap(), "ready");
     let path = tree.cgroup_path().unwrap().to_owned();
     let members: Vec<i32> = std::fs::read_to_string(path.join("cgroup.procs"))
@@ -455,7 +466,6 @@ fn detach_hands_the_members_back_to_the_owners_cgroup() {
     linux::sweep_stale_cgroups().unwrap();
     thread::sleep(Duration::from_millis(100));
     assert_eq!(child.try_wait().unwrap(), None, "the leader was stopped");
-    let group = rustix::process::Pid::from_raw(i32::try_from(child.id()).unwrap()).unwrap();
     rustix::process::kill_process_group(group, rustix::process::Signal::KILL).unwrap();
     child.wait().unwrap();
 }
