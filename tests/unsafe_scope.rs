@@ -115,6 +115,7 @@ fn child_tree_has_no_unsafe_and_forbids_it() {
         "src/unix.rs",
         "src/windows.rs",
         "src/linux_sys.rs",
+        "src/tokio.rs",
     ] {
         assert_eq!(sites(path), [], "{path}");
     }
@@ -131,7 +132,16 @@ fn every_source_file_of_child_tree_is_checked() {
         .map(|entry| entry.unwrap().file_name().into_string().unwrap())
         .collect();
     files.sort();
-    assert_eq!(files, ["lib.rs", "linux_sys.rs", "unix.rs", "windows.rs"]);
+    assert_eq!(
+        files,
+        [
+            "lib.rs",
+            "linux_sys.rs",
+            "tokio.rs",
+            "unix.rs",
+            "windows.rs"
+        ]
+    );
 }
 
 #[test]
