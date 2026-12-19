@@ -1,0 +1,111 @@
+//! The Job Object backend for Windows.
+//!
+//! The child starts suspended and in its own console process group, joins a
+//! kill-on-close job, and only then runs. Every descendant belongs to the
+//! job, and closing the job, including when the owner dies, kills them all.
+
+use std::{
+    io,
+    os::windows::process::CommandExt,
+    process::{Child, Command},
+};
+
+use proctree_windows::{Job, NEW_PROCESS_GROUP, SPAWN_FLAGS};
+
+use crate::{Backend, Containment, Escapes, Options};
+
+/// proctree's own flags plus the caller's extra flags.
+fn creation_flags(options: &Options) -> u32 {
+    SPAWN_FLAGS | NEW_PROCESS_GROUP | options.windows_creation_flags
+}
+
+/// Exit code of every process the tree kills.
+const KILLED_EXIT_CODE: u32 = 1;
+
+#[derive(Debug)]
+pub(crate) struct Tree {
+    leader: u32,
+    job: Job,
+}
+
+pub(crate) fn spawn(command: &mut Command, options: &Options) -> io::Result<(Child, Tree)> {
+    let job = Job::new_kill_on_close()?;
+    let mut child = command.creation_flags(creation_flags(options)).spawn()?;
+    if let Err(error) = job.adopt(&child) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(error.into());
+    }
+    let leader = child.id();
+    Ok((child, Tree { leader, job }))
+}
+
+#[cfg(feature = "tokio")]
+pub(crate) fn spawn_tokio(
+    command: &mut tokio::process::Command,
+    options: &Options,
+) -> io::Result<(tokio::process::Child, Tree)> {
+    let job = Job::new_kill_on_close()?;
+    let mut child = command.creation_flags(creation_flags(options)).spawn()?;
+    if let Err(error) = job.adopt_tokio_child(&child) {
+        let _ = child.start_kill();
+        return Err(error.into());
+    }
+    let leader = child
+        .id()
+        .ok_or_else(|| io::Error::other("the child exited before it could be held"))?;
+    Ok((child, Tree { leader, job }))
+}
+
+impl Tree {
+    pub(crate) fn cgroup_path(&self) -> Option<&std::path::Path> {
+        None
+    }
+
+    pub(crate) fn finish(&mut self) {}
+
+    pub(crate) fn leader(&self) -> u32 {
+        self.leader
+    }
+
+    pub(crate) fn containment(&self) -> Containment {
+        Containment {
+            backend: Backend::JobObject,
+            escapes: Escapes::All,
+            stops_on_owner_crash: true,
+            fallback: None,
+        }
+    }
+
+    pub(crate) fn kill(&mut self) -> io::Result<()> {
+        self.job.terminate(KILLED_EXIT_CODE)
+    }
+
+    /// Windows has no polite stop signal; the caller asks the child itself.
+    pub(crate) fn request_stop(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+
+    pub(crate) fn is_empty(&mut self) -> io::Result<bool> {
+        Ok(self.job.counts()?.active == 0)
+    }
+
+    pub(crate) fn count(&self) -> Option<u32> {
+        self.job.counts().ok().map(|counts| counts.active)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extra_flags_are_added_to_proctree_flags() {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let options = Options::new().windows_creation_flags(CREATE_NO_WINDOW);
+        assert_eq!(
+            creation_flags(&options),
+            SPAWN_FLAGS | NEW_PROCESS_GROUP | CREATE_NO_WINDOW
+        );
+    }
+}

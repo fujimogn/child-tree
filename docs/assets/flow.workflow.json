@@ -1,0 +1,171 @@
+{
+  "schema_version": 1,
+  "diagram_type": "workflow",
+  "meta": {
+    "title": "proctree",
+    "subtitle": "spawn, hold, run, stop",
+    "output": "flow.html",
+    "quality_profile": "showcase"
+  },
+  "lanes": [
+    {
+      "id": "win",
+      "label": "Windows"
+    },
+    {
+      "id": "cg",
+      "label": "Linux, delegated cgroup"
+    },
+    {
+      "id": "pg",
+      "label": "Linux / macOS"
+    }
+  ],
+  "phases": [
+    {
+      "id": "p-spawn",
+      "label": "spawn",
+      "fromCol": 0,
+      "toCol": 0
+    },
+    {
+      "id": "p-hold",
+      "label": "hold",
+      "fromCol": 1,
+      "toCol": 3
+    },
+    {
+      "id": "p-stop",
+      "label": "kill / stop",
+      "fromCol": 5,
+      "toCol": 5
+    }
+  ],
+  "groups": [],
+  "mainPath": [
+    "w-spawn",
+    "w-assign",
+    "w-resume",
+    "w-kill"
+  ],
+  "nodes": [
+    {
+      "id": "w-spawn",
+      "lane": "win",
+      "col": 0,
+      "type": "frontend",
+      "label": "Spawn",
+      "sublabel": "suspended"
+    },
+    {
+      "id": "w-assign",
+      "lane": "win",
+      "col": 1,
+      "type": "security",
+      "label": "Assign",
+      "sublabel": "to a Job"
+    },
+    {
+      "id": "w-resume",
+      "lane": "win",
+      "col": 3,
+      "type": "backend",
+      "label": "Resume",
+      "sublabel": "child runs"
+    },
+    {
+      "id": "w-kill",
+      "lane": "win",
+      "col": 5,
+      "type": "database",
+      "label": "Close",
+      "sublabel": "the Job"
+    },
+    {
+      "id": "c-spawn",
+      "lane": "cg",
+      "col": 0,
+      "type": "frontend",
+      "label": "Spawn",
+      "sublabel": "new group"
+    },
+    {
+      "id": "c-move",
+      "lane": "cg",
+      "col": 1,
+      "type": "security",
+      "label": "Move",
+      "sublabel": "into cgroup"
+    },
+    {
+      "id": "c-adopt",
+      "lane": "cg",
+      "col": 3,
+      "type": "backend",
+      "label": "Re-check",
+      "sublabel": "early forks"
+    },
+    {
+      "id": "c-kill",
+      "lane": "cg",
+      "col": 5,
+      "type": "database",
+      "label": "Kill",
+      "sublabel": "cgroup.kill"
+    },
+    {
+      "id": "g-spawn",
+      "lane": "pg",
+      "col": 0,
+      "type": "frontend",
+      "label": "Spawn",
+      "sublabel": "new group"
+    },
+    {
+      "id": "g-kill",
+      "lane": "pg",
+      "col": 5,
+      "type": "database",
+      "label": "Signal",
+      "sublabel": "the group"
+    }
+  ],
+  "edges": [
+    {
+      "id": "w1",
+      "from": "w-spawn",
+      "to": "w-assign"
+    },
+    {
+      "id": "w2",
+      "from": "w-assign",
+      "to": "w-resume"
+    },
+    {
+      "id": "w3",
+      "from": "w-resume",
+      "to": "w-kill"
+    },
+    {
+      "id": "c1",
+      "from": "c-spawn",
+      "to": "c-move"
+    },
+    {
+      "id": "c2",
+      "from": "c-move",
+      "to": "c-adopt"
+    },
+    {
+      "id": "c3",
+      "from": "c-adopt",
+      "to": "c-kill"
+    },
+    {
+      "id": "g1",
+      "from": "g-spawn",
+      "to": "g-kill"
+    }
+  ],
+  "cards": []
+}

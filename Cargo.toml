@@ -1,0 +1,37 @@
+[package]
+description = "Own a child process and its descendants with one API on Windows, Linux and macOS"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+name = "proctree"
+publish = false
+rust-version = "1.88"
+version = "0.1.0"
+
+[dependencies.tokio]
+default-features = false
+features = ["process", "io-util", "time", "rt", "signal"]
+optional = true
+version = "1"
+
+[dev-dependencies.tokio]
+default-features = false
+features = ["process", "io-util", "time", "rt", "signal", "macros"]
+version = "1"
+
+[features]
+tokio = ["dep:tokio", "proctree-windows/tokio"]
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[target."cfg(unix)".dependencies.rustix]
+default-features = false
+features = ["std", "process", "fs", "system"]
+version = "1"
+
+[target."cfg(windows)".dependencies.proctree-windows]
+path = "proctree-windows"
+
+[workspace]
+members = ["proctree-windows", "proctree-macos"]
+resolver = "3"

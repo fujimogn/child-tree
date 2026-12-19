@@ -1,0 +1,29 @@
+[package]
+description = "Windows Job Object wrapper that holds a child process and its descendants"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+name = "proctree-windows"
+publish = false
+rust-version = "1.88"
+version = "0.1.0"
+
+[features]
+tokio = ["dep:tokio"]
+
+[lints.rust]
+unsafe_code = "deny"
+
+[target."cfg(windows)".dependencies.tokio]
+default-features = false
+features = ["process", "io-util", "time", "rt", "signal"]
+optional = true
+version = "1"
+
+[target."cfg(windows)".dependencies.windows-sys]
+features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Diagnostics_ToolHelp", "Win32_System_JobObjects", "Win32_System_Threading"]
+version = "=0.61.2"
+
+[target."cfg(windows)".dev-dependencies.tokio]
+default-features = false
+features = ["process", "io-util", "time", "rt", "signal"]
+version = "1"

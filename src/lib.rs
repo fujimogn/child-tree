@@ -1,0 +1,436 @@
+//! Own a child process and its descendants with one API on every OS.
+//!
+//! [`spawn`] starts a child as the root of a [`Tree`] and returns the
+//! standard [`Child`] together with the tree. The caller keeps the `Child`:
+//! its pipes, `try_wait`, and `wait` work as usual. The tree stops the child
+//! and its descendants: [`Tree::kill`] at once, [`Tree::stop`] after a grace
+//! period.
+//!
+//! What a tree can guarantee depends on the OS and is reported at run time by
+//! [`Tree::containment`]:
+//!
+//! | | Windows (Job Object) | Linux and macOS (process group) |
+//! |---|---|---|
+//! | Descendant that leaves the group (`setsid`, `setpgid`) | stopped | not stopped |
+//! | Owner crashes | descendants stop | descendants remain |
+//! | Polite stop signal | none (ask the child, for example by closing stdin) | `SIGTERM` |
+//!
+//! On every OS the child gets its own process group, so a terminal's Ctrl+C
+//! reaches only the owner, which then stops the tree. Because a new process
+//! group is always created, the child does not receive the console's Ctrl+C.
+
+#![forbid(unsafe_code)]
+
+use std::{
+    io,
+    process::{Child, Command, ExitStatus},
+    thread,
+    time::{Duration, Instant},
+};
+
+#[cfg(target_os = "linux")]
+mod linux_sys;
+#[cfg(unix)]
+#[path = "unix.rs"]
+mod sys;
+#[cfg(windows)]
+#[path = "windows.rs"]
+mod sys;
+
+/// How long [`Tree::stop`] and [`Tree::close`] wait for a killed tree to
+/// empty before reporting `TimedOut`.
+const DRAIN_LIMIT: Duration = Duration::from_secs(5);
+
+/// Waits between emptiness checks: short at first, since a killed tree
+/// usually empties within a millisecond, then doubling up to 10 ms.
+struct Poll(Duration);
+
+impl Poll {
+    const FIRST: Duration = Duration::from_micros(50);
+    const MAX: Duration = Duration::from_millis(10);
+
+    fn new() -> Self {
+        Self(Self::FIRST)
+    }
+
+    fn next(&mut self) -> Duration {
+        let wait = self.0;
+        self.0 = (self.0 * 2).min(Self::MAX);
+        wait
+    }
+}
+
+/// The mechanism that holds a tree.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum Backend {
+    /// A Windows Job Object that kills its processes when closed.
+    JobObject,
+    /// A Linux cgroup v2 in a delegated subtree.
+    Cgroup,
+    /// A Unix process group led by the child.
+    ProcessGroup,
+}
+
+/// Which descendants that try to leave the tree are still stopped.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum Escapes {
+    /// A descendant that leaves the process group is not stopped.
+    NotStopped,
+    /// Every descendant is stopped, except one that leaves in the short
+    /// window between spawning the child and moving it into the cgroup.
+    AllExceptSpawnRace,
+    /// No descendant can leave.
+    All,
+}
+
+/// What a tree guarantees, as decided when it was spawned.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub struct Containment {
+    /// The mechanism in use.
+    pub backend: Backend,
+    /// Which escaping descendants are still stopped.
+    pub escapes: Escapes,
+    /// Whether descendants stop when the owning process dies abruptly.
+    pub stops_on_owner_crash: bool,
+    /// On Linux, why the process group is used instead of a cgroup.
+    pub fallback: Option<FallbackReason>,
+}
+
+/// Why a Linux tree uses the process group instead of a cgroup.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum FallbackReason {
+    /// [`linux::CgroupPolicy::Off`] was chosen.
+    Disabled,
+    /// No cgroup v2 hierarchy is mounted, or this process is not in it.
+    NoUnifiedHierarchy,
+    /// Neither this process's cgroup nor an ancestor is delegated.
+    NotDelegated,
+    /// Creating the tree's cgroup failed.
+    CreateFailed(io::ErrorKind),
+    /// The kernel lacks `cgroup.kill` (before Linux 5.14).
+    NoCgroupKill,
+    /// Moving the child into the cgroup failed.
+    AddFailed(io::ErrorKind),
+}
+
+/// Linux-only settings. They are accepted on every OS so that callers need no
+/// `cfg`; elsewhere they have no effect or return `Unsupported`.
+pub mod linux {
+    use std::{io, path::PathBuf};
+
+    /// Whether a tree uses a cgroup v2.
+    #[derive(Clone, Debug, Default, Eq, PartialEq)]
+    #[non_exhaustive]
+    pub enum CgroupPolicy {
+        /// Use a cgroup when this process's cgroup or an ancestor is marked
+        /// delegated (`user.delegate`), otherwise the process group.
+        #[default]
+        Auto,
+        /// Always use the process group.
+        Off,
+        /// Use a cgroup below this process's cgroup, which the caller states
+        /// is delegated: an ancestor (or itself) at this path. A wrong path is
+        /// an error rather than a fallback.
+        Delegated(PathBuf),
+    }
+
+    /// Make this process the subreaper of its descendants, so that members
+    /// orphaned inside a tree are reparented here and reaped by the tree.
+    ///
+    /// Process-wide and permanent. Needs Linux 5.4 or later; other OSes
+    /// return `Unsupported`. Only members of a tree are reaped; other
+    /// orphans become this process's children and are left to the caller.
+    pub fn enable_subreaper() -> io::Result<()> {
+        #[cfg(target_os = "linux")]
+        return crate::linux_sys::enable_subreaper();
+        #[cfg(not(target_os = "linux"))]
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "the subreaper is Linux-only",
+        ))
+    }
+
+    /// Kill and remove cgroups left by owners that have died, and retry
+    /// cleanup this process could not finish. Returns the stale cgroups
+    /// found. Call it at startup; other OSes return 0.
+    pub fn sweep_stale_cgroups() -> io::Result<usize> {
+        #[cfg(target_os = "linux")]
+        return crate::linux_sys::sweep_stale_cgroups();
+        #[cfg(not(target_os = "linux"))]
+        Ok(0)
+    }
+}
+
+/// The result of [`Tree::stop`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub struct Stopped {
+    /// True when the grace period ran out and the tree was killed.
+    pub forced: bool,
+    /// The child's exit status, if it was reaped.
+    pub status: Option<ExitStatus>,
+    /// Processes in the tree when the stop began, where the backend can
+    /// count them. With a cgroup, only the cgroup's members are counted, not
+    /// a group member left outside it.
+    pub observed: Option<u32>,
+    /// Processes killed after the grace period, where the backend can count
+    /// them, counted the same way as `observed`.
+    pub killed: Option<u32>,
+}
+
+/// The child and every descendant the backend can hold.
+///
+/// Dropping a tree kills what is left of it without waiting. Prefer
+/// [`Tree::close`], which waits for the tree to empty.
+#[derive(Debug)]
+pub struct Tree {
+    inner: sys::Tree,
+}
+
+/// How to spawn a tree. Each setting applies only on the OS it names and is
+/// ignored elsewhere, so one value serves every OS.
+#[derive(Clone, Debug, Default)]
+#[non_exhaustive]
+pub struct Options {
+    windows_creation_flags: u32,
+    pub(crate) cgroup: linux::CgroupPolicy,
+}
+
+impl Options {
+    /// The defaults: no extra flags.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Windows creation flags to add to proctree's own (suspended start and
+    /// a new process group). Set them here, not with
+    /// `CommandExt::creation_flags`, which [`spawn`] replaces.
+    pub fn windows_creation_flags(mut self, flags: u32) -> Self {
+        self.windows_creation_flags = flags;
+        self
+    }
+
+    /// Whether a Linux tree uses a cgroup v2. The default is
+    /// [`linux::CgroupPolicy::Auto`].
+    pub fn cgroup(mut self, policy: linux::CgroupPolicy) -> Self {
+        self.cgroup = policy;
+        self
+    }
+}
+
+/// Spawn `command` as the root of a new tree with default [`Options`].
+///
+/// On Windows the child starts suspended, joins a kill-on-close job, and only
+/// then runs, so it cannot create a descendant outside the job. On Unix the
+/// child leads a new process group. Creation flags set on `command` itself
+/// are replaced on Windows; pass extra flags through [`spawn_with`].
+pub fn spawn(command: &mut Command) -> io::Result<(Child, Tree)> {
+    spawn_with(command, &Options::default())
+}
+
+/// [`spawn`] with explicit [`Options`].
+pub fn spawn_with(command: &mut Command, options: &Options) -> io::Result<(Child, Tree)> {
+    let (child, inner) = sys::spawn(command, options)?;
+    Ok((child, Tree { inner }))
+}
+
+/// [`spawn`] for a tokio command.
+#[cfg(feature = "tokio")]
+pub fn spawn_tokio(
+    command: &mut tokio::process::Command,
+) -> io::Result<(tokio::process::Child, Tree)> {
+    spawn_tokio_with(command, &Options::default())
+}
+
+/// [`spawn_with`] for a tokio command.
+#[cfg(feature = "tokio")]
+pub fn spawn_tokio_with(
+    command: &mut tokio::process::Command,
+    options: &Options,
+) -> io::Result<(tokio::process::Child, Tree)> {
+    let (child, inner) = sys::spawn_tokio(command, options)?;
+    Ok((child, Tree { inner }))
+}
+
+impl Tree {
+    /// What this tree guarantees.
+    pub fn containment(&self) -> Containment {
+        self.inner.containment()
+    }
+
+    /// The tree's cgroup directory when the cgroup backend is in use.
+    pub fn cgroup_path(&self) -> Option<&std::path::Path> {
+        self.inner.cgroup_path()
+    }
+
+    /// Kill every process the tree holds, at once.
+    pub fn kill(&mut self) -> io::Result<()> {
+        self.inner.kill()
+    }
+
+    /// True once the child has been reaped and no other process of the tree
+    /// is alive. `child` must be the child returned with this tree; it is
+    /// reaped here if it has exited, so that an unreaped leader does not keep
+    /// the tree alive. Its status stays in `child` for a later `wait`.
+    pub fn is_empty(&mut self, child: &mut Child) -> io::Result<bool> {
+        self.check_leader(Some(child.id()))?;
+        // The leader is checked first: a backend may count it as gone a
+        // moment before its exit can be reaped.
+        Ok(child.try_wait()?.is_some() && self.inner.is_empty()?)
+    }
+
+    /// [`Tree::is_empty`] for a tokio child. A child that tokio has already
+    /// reaped no longer reports its PID and is accepted as the leader without
+    /// a check, so passing the wrong reaped child goes undetected.
+    #[cfg(feature = "tokio")]
+    pub fn is_empty_tokio(&mut self, child: &mut tokio::process::Child) -> io::Result<bool> {
+        self.check_leader(child.id())?;
+        Ok(child.try_wait()?.is_some() && self.inner.is_empty()?)
+    }
+
+    /// Ask the tree to stop, wait up to `grace`, then kill what is left.
+    /// A `grace` too long to add to the clock, such as `Duration::MAX`,
+    /// waits without a limit.
+    ///
+    /// On Unix the polite request is `SIGTERM` to the group; with a cgroup it
+    /// also goes to each member through a pidfd, so a member still in the
+    /// group may receive `SIGTERM` twice. Windows has no
+    /// such signal: ask the child to exit first (for example by closing its
+    /// stdin or sending a protocol message), then call `stop`.
+    pub fn stop(&mut self, child: &mut Child, grace: Duration) -> io::Result<Stopped> {
+        self.check_leader(Some(child.id()))?;
+        let observed = self.inner.count();
+        self.inner.request_stop()?;
+        // A grace too long to add to the clock means no limit.
+        let deadline = Instant::now().checked_add(grace);
+        let mut poll = Poll::new();
+        let mut stopped = Stopped {
+            forced: false,
+            status: None,
+            observed,
+            killed: None,
+        };
+        loop {
+            if self.is_empty(child)? {
+                stopped.status = child.try_wait()?;
+                return Ok(stopped);
+            }
+            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                break;
+            }
+            thread::sleep(poll.next());
+        }
+        stopped.forced = true;
+        stopped.killed = self.inner.count();
+        self.inner.kill()?;
+        let deadline = Instant::now() + DRAIN_LIMIT;
+        let mut poll = Poll::new();
+        while !self.is_empty(child)? {
+            if Instant::now() >= deadline {
+                return Err(drain_timeout());
+            }
+            thread::sleep(poll.next());
+        }
+        stopped.status = child.try_wait()?;
+        Ok(stopped)
+    }
+
+    /// [`Tree::stop`] for a tokio child, waiting without blocking the runtime.
+    #[cfg(feature = "tokio")]
+    pub async fn stop_async(
+        &mut self,
+        child: &mut tokio::process::Child,
+        grace: Duration,
+    ) -> io::Result<Stopped> {
+        self.check_leader(child.id())?;
+        let observed = self.inner.count();
+        self.inner.request_stop()?;
+        // A grace too long to add to the clock means no limit.
+        let deadline = Instant::now().checked_add(grace);
+        let mut poll = Poll::new();
+        let mut stopped = Stopped {
+            forced: false,
+            status: None,
+            observed,
+            killed: None,
+        };
+        loop {
+            if self.is_empty_tokio(child)? {
+                stopped.status = child.try_wait()?;
+                return Ok(stopped);
+            }
+            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                break;
+            }
+            tokio::time::sleep(poll.next()).await;
+        }
+        stopped.forced = true;
+        stopped.killed = self.inner.count();
+        self.inner.kill()?;
+        let deadline = Instant::now() + DRAIN_LIMIT;
+        let mut poll = Poll::new();
+        while !self.is_empty_tokio(child)? {
+            if Instant::now() >= deadline {
+                return Err(drain_timeout());
+            }
+            tokio::time::sleep(poll.next()).await;
+        }
+        stopped.status = child.try_wait()?;
+        Ok(stopped)
+    }
+
+    /// Kill what is left of the tree and wait for it to empty.
+    pub fn close(mut self, child: &mut Child) -> io::Result<()> {
+        self.check_leader(Some(child.id()))?;
+        self.inner.kill()?;
+        let deadline = Instant::now() + DRAIN_LIMIT;
+        let mut poll = Poll::new();
+        while !self.is_empty(child)? {
+            if Instant::now() >= deadline {
+                return Err(drain_timeout());
+            }
+            thread::sleep(poll.next());
+        }
+        self.inner.finish();
+        Ok(())
+    }
+
+    /// [`Tree::close`] for a tokio child.
+    #[cfg(feature = "tokio")]
+    pub async fn close_async(mut self, child: &mut tokio::process::Child) -> io::Result<()> {
+        self.check_leader(child.id())?;
+        self.inner.kill()?;
+        let deadline = Instant::now() + DRAIN_LIMIT;
+        let mut poll = Poll::new();
+        while !self.is_empty_tokio(child)? {
+            if Instant::now() >= deadline {
+                return Err(drain_timeout());
+            }
+            tokio::time::sleep(poll.next()).await;
+        }
+        self.inner.finish();
+        Ok(())
+    }
+
+    /// `pid` is the PID the caller's child reports, `None` once reaped.
+    fn check_leader(&self, pid: Option<u32>) -> io::Result<()> {
+        match pid {
+            Some(pid) if pid != self.inner.leader() => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the child does not lead this tree",
+            )),
+            _ => Ok(()),
+        }
+    }
+}
+
+fn drain_timeout() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::TimedOut,
+        "the killed tree did not empty in time",
+    )
+}

@@ -1,0 +1,14 @@
+[package]
+description = "Read-only macOS process observations with safe wrappers"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+name = "proctree-macos"
+publish = false
+rust-version = "1.88"
+version = "0.1.0"
+
+[lints.rust]
+unsafe_code = "deny"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "=0.2.191"

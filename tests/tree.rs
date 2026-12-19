@@ -1,0 +1,306 @@
+//! Cross-OS scenarios for `proctree`.
+//!
+//! The test binary re-executes itself as fixture processes selected by
+//! `PROCTREE_ROLE`. A descendant that inherits the reader's stdout keeps the
+//! pipe open, so EOF on that pipe means every inheriting process is gone.
+
+use std::{
+    io::{self, BufRead, BufReader, Read},
+    process::{Child, ChildStdout, Command, Stdio},
+    sync::mpsc,
+    thread,
+    time::{Duration, Instant},
+};
+
+use proctree::{Backend, Escapes, Options, Tree};
+
+const ROLE: &str = "PROCTREE_ROLE";
+const LIMIT: Duration = Duration::from_secs(20);
+
+fn fixture(role: &str) -> Command {
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
+        .args(["--exact", "fixture_role", "--nocapture", "--test-threads=1"])
+        .env(ROLE, role)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    command
+}
+
+fn sleep_forever() -> ! {
+    loop {
+        thread::sleep(Duration::from_secs(3600));
+    }
+}
+
+/// Fixture entry point; a no-op unless re-executed with `PROCTREE_ROLE`.
+#[test]
+fn fixture_role() {
+    let Ok(role) = std::env::var(ROLE) else {
+        return;
+    };
+    match role.as_str() {
+        "sleeper" => sleep_forever(),
+        // Exit once stdin closes: the owner's polite stop request.
+        "until_stdin_closes" => {
+            let _ = io::stdin().read_to_end(&mut Vec::new());
+            std::process::exit(0)
+        }
+        // Spawn a grandchild that inherits stdout, then report and sleep.
+        "spawner" | "spawn_and_exit" | "escaper" => {
+            let mut grandchild = fixture("sleeper");
+            grandchild.stdout(Stdio::inherit());
+            #[cfg(unix)]
+            if role == "escaper" {
+                use std::os::unix::process::CommandExt;
+                grandchild.process_group(0);
+            }
+            #[expect(clippy::zombie_processes, reason = "the tree owns the grandchild")]
+            let grandchild = grandchild.spawn().unwrap();
+            println!("spawned {}", grandchild.id());
+            if role == "spawn_and_exit" {
+                std::process::exit(0);
+            }
+            sleep_forever()
+        }
+        other => panic!("unknown role {other}"),
+    }
+}
+
+/// Read lines until one starting with `marker`, then hand the rest of the
+/// pipe to a reader thread that reports EOF. Returns the marker line.
+fn after_marker(stdout: ChildStdout, marker: &str) -> (String, mpsc::Receiver<()>) {
+    let (found, seen) = mpsc::channel();
+    let (sender, receiver) = mpsc::channel();
+    let marker = marker.to_owned();
+    thread::spawn(move || {
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                return;
+            }
+            // libtest prints `test fixture_role ... ` without a newline first.
+            if let Some(at) = line.find(&marker) {
+                let _ = found.send(line[at..].trim_end().to_owned());
+                break;
+            }
+        }
+        let _ = reader.read_to_end(&mut Vec::new());
+        let _ = sender.send(());
+    });
+    let line = seen
+        .recv_timeout(LIMIT)
+        .expect("fixture did not report its marker");
+    (line, receiver)
+}
+
+fn wait_empty(tree: &mut Tree, child: &mut Child) {
+    let until = Instant::now() + LIMIT;
+    while !tree.is_empty(child).unwrap() {
+        assert!(Instant::now() < until, "tree did not empty");
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Killing the tree reaches a grandchild, and the tree reports empty once
+/// the leader is reaped through the caller's `Child`.
+#[test]
+fn kill_reaches_grandchild() {
+    let (mut child, mut tree) = proctree::spawn(&mut fixture("spawner")).unwrap();
+    let (_, eof) = after_marker(child.stdout.take().unwrap(), "spawned");
+    assert!(!tree.is_empty(&mut child).unwrap());
+    tree.kill().unwrap();
+    eof.recv_timeout(LIMIT)
+        .expect("grandchild kept the pipe open");
+    wait_empty(&mut tree, &mut child);
+}
+
+/// The leader exiting does not empty the tree while a grandchild lives.
+#[test]
+fn leader_exit_leaves_tree_nonempty_until_kill() {
+    let (mut child, mut tree) = proctree::spawn(&mut fixture("spawn_and_exit")).unwrap();
+    let (_, eof) = after_marker(child.stdout.take().unwrap(), "spawned");
+    child.wait().unwrap();
+    assert!(!tree.is_empty(&mut child).unwrap());
+    tree.kill().unwrap();
+    eof.recv_timeout(LIMIT)
+        .expect("grandchild kept the pipe open");
+    wait_empty(&mut tree, &mut child);
+}
+
+/// A child that stops on the owner's request ends `stop` without force.
+#[test]
+fn stop_without_force_when_the_tree_exits() {
+    let mut command = fixture("until_stdin_closes");
+    command.stdin(Stdio::piped());
+    let (mut child, mut tree) = proctree::spawn(&mut command).unwrap();
+    drop(child.stdin.take());
+    let stopped = tree.stop(&mut child, LIMIT).unwrap();
+    assert!(!stopped.forced);
+    // On Unix the polite request is SIGTERM, which may end the child first.
+    assert!(stopped.status.is_some());
+    assert!(tree.is_empty(&mut child).unwrap());
+}
+
+/// A grace of `Duration::MAX` waits without a limit instead of panicking.
+#[test]
+fn stop_with_an_unbounded_grace_waits_for_the_tree() {
+    let mut command = fixture("until_stdin_closes");
+    command.stdin(Stdio::piped());
+    let (mut child, mut tree) = proctree::spawn(&mut command).unwrap();
+    drop(child.stdin.take());
+    let stopped = tree.stop(&mut child, Duration::MAX).unwrap();
+    assert!(!stopped.forced);
+    assert!(tree.is_empty(&mut child).unwrap());
+}
+
+/// The tokio entry also takes `Duration::MAX` as an unbounded grace.
+#[cfg(feature = "tokio")]
+#[tokio::test(flavor = "current_thread")]
+async fn stop_async_with_an_unbounded_grace_waits_for_the_tree() {
+    let mut command = tokio::process::Command::from(fixture("until_stdin_closes"));
+    command.stdin(Stdio::piped());
+    let (mut child, mut tree) = proctree::spawn_tokio(&mut command).unwrap();
+    drop(child.stdin.take());
+    let stopped = tree.stop_async(&mut child, Duration::MAX).await.unwrap();
+    assert!(!stopped.forced);
+    assert!(tree.is_empty_tokio(&mut child).unwrap());
+}
+
+/// A tree that outlives the grace period is forced.
+#[test]
+fn stop_forces_after_grace() {
+    #[cfg(unix)]
+    let mut command = {
+        // Ignore SIGTERM, so only the forced stop ends it.
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "trap '' TERM; echo ignoring; exec sleep 3600"]);
+        command.stdout(Stdio::piped());
+        command
+    };
+    #[cfg(windows)]
+    let mut command = {
+        let mut command = fixture("spawner");
+        command.stdout(Stdio::piped());
+        command
+    };
+    let (mut child, mut tree) = proctree::spawn(&mut command).unwrap();
+    // Wait until the fixture ignores SIGTERM (Unix) or holds a grandchild.
+    #[cfg(unix)]
+    let _ready = after_marker(child.stdout.take().unwrap(), "ignoring");
+    #[cfg(windows)]
+    let _ready = after_marker(child.stdout.take().unwrap(), "spawned");
+    let started = Instant::now();
+    let stopped = tree.stop(&mut child, Duration::from_millis(200)).unwrap();
+    assert!(stopped.forced);
+    assert!(started.elapsed() >= Duration::from_millis(200));
+    assert!(tree.is_empty(&mut child).unwrap());
+}
+
+/// Passing the `Child` of another tree is rejected.
+#[test]
+fn another_trees_child_is_rejected() {
+    let (mut first, mut first_tree) = proctree::spawn(&mut fixture("sleeper")).unwrap();
+    let (mut second, mut second_tree) = proctree::spawn(&mut fixture("sleeper")).unwrap();
+    let error = first_tree.is_empty(&mut second).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    first_tree.kill().unwrap();
+    second_tree.kill().unwrap();
+    wait_empty(&mut first_tree, &mut first);
+    wait_empty(&mut second_tree, &mut second);
+}
+
+/// Each OS reports the backend it uses and what that backend guarantees.
+#[test]
+fn containment_names_the_backend() {
+    // Linux's cgroup backend is covered in `tests/linux.rs`.
+    let options = Options::new().cgroup(proctree::linux::CgroupPolicy::Off);
+    let (mut child, mut tree) = proctree::spawn_with(&mut fixture("sleeper"), &options).unwrap();
+    let containment = tree.containment();
+    #[cfg(windows)]
+    {
+        assert_eq!(containment.backend, Backend::JobObject);
+        assert_eq!(containment.escapes, Escapes::All);
+        assert!(containment.stops_on_owner_crash);
+    }
+    #[cfg(unix)]
+    {
+        assert_eq!(containment.backend, Backend::ProcessGroup);
+        assert_eq!(containment.escapes, Escapes::NotStopped);
+        assert!(!containment.stops_on_owner_crash);
+    }
+    tree.kill().unwrap();
+    wait_empty(&mut tree, &mut child);
+}
+
+/// The process-group backend cannot stop a descendant that left the group:
+/// the documented limit, fixed by a test.
+#[cfg(unix)]
+#[test]
+fn process_group_does_not_stop_an_escaped_grandchild() {
+    let options = Options::new().cgroup(proctree::linux::CgroupPolicy::Off);
+    let (mut child, mut tree) = proctree::spawn_with(&mut fixture("escaper"), &options).unwrap();
+    let (line, _eof) = after_marker(child.stdout.take().unwrap(), "spawned");
+    let grandchild: i32 = line.trim_start_matches("spawned ").parse().unwrap();
+    let pid = rustix::process::Pid::from_raw(grandchild).unwrap();
+    // Kill the escapee even when an assertion fails, so that it does not
+    // keep the test's output pipe open.
+    struct Escapee(rustix::process::Pid);
+    impl Drop for Escapee {
+        fn drop(&mut self) {
+            let _ = rustix::process::kill_process(self.0, rustix::process::Signal::KILL);
+        }
+    }
+    let _escapee = Escapee(pid);
+    tree.kill().unwrap();
+    wait_empty(&mut tree, &mut child);
+    assert!(
+        rustix::process::test_kill_process(pid).is_ok(),
+        "escapee was stopped"
+    );
+}
+
+/// The tokio entries hold the same tree and wait without blocking.
+#[cfg(feature = "tokio")]
+#[tokio::test(flavor = "current_thread")]
+async fn tokio_entries_stop_the_tree() {
+    let mut command = tokio::process::Command::from(fixture("spawner"));
+    let (mut child, mut tree) = proctree::spawn_tokio(&mut command).unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let mut lines = tokio::io::BufReader::new(stdout);
+    let mut line = String::new();
+    while !line.contains("spawned") {
+        line.clear();
+        assert!(
+            tokio::io::AsyncBufReadExt::read_line(&mut lines, &mut line)
+                .await
+                .unwrap()
+                > 0
+        );
+    }
+    assert!(!tree.is_empty_tokio(&mut child).unwrap());
+    let stopped = tree
+        .stop_async(&mut child, Duration::from_millis(200))
+        .await
+        .unwrap();
+    assert!(stopped.status.is_some());
+    assert!(tree.is_empty_tokio(&mut child).unwrap());
+    tree.close_async(&mut child).await.unwrap();
+}
+
+/// Extra Windows creation flags are added to proctree's own flags, not
+/// replaced; other OSes ignore them.
+#[test]
+fn extra_creation_flags_are_kept() {
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let options = Options::new().windows_creation_flags(CREATE_NO_WINDOW);
+    let (mut child, mut tree) = proctree::spawn_with(&mut fixture("spawner"), &options).unwrap();
+    let (_, eof) = after_marker(child.stdout.take().unwrap(), "spawned");
+    tree.kill().unwrap();
+    eof.recv_timeout(LIMIT)
+        .expect("grandchild kept the pipe open");
+    wait_empty(&mut tree, &mut child);
+}
