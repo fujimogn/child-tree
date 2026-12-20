@@ -42,6 +42,10 @@ fn fixture_role() {
     };
     match role.as_str() {
         "sleeper" => sleep_forever(),
+        "ready_sleeper" => {
+            println!("grandchild-ready {}", std::process::id());
+            sleep_forever()
+        }
         // Without a console, stop a tree that asks for Ctrl+Break: the
         // request fails, so stop must kill at once instead of waiting.
         #[cfg(windows)]
@@ -65,8 +69,13 @@ fn fixture_role() {
             std::process::exit(0)
         }
         // Spawn a grandchild that inherits stdout, then report and sleep.
-        "spawner" | "spawn_and_exit" | "escaper" => {
-            let mut grandchild = fixture("sleeper");
+        "spawner" | "spawn_and_exit" | "escaper" | "ctrl_break_spawner" => {
+            let sleeper = if role == "ctrl_break_spawner" {
+                "ready_sleeper"
+            } else {
+                "sleeper"
+            };
+            let mut grandchild = fixture(sleeper);
             grandchild.stdout(Stdio::inherit());
             #[cfg(unix)]
             if role == "escaper" {
@@ -149,6 +158,21 @@ fn kill_reaches_grandchild() {
     eof.recv_timeout(LIMIT)
         .expect("grandchild kept the pipe open");
     wait_empty(&mut tree, &mut child);
+}
+
+#[test]
+fn ready_marker_identifies_the_running_grandchild() {
+    let (mut child, mut tree) = child_tree::spawn(&mut fixture("ctrl_break_spawner")).unwrap();
+    let (line, eof) = after_marker(child.stdout.take().unwrap(), "grandchild-ready ");
+    let grandchild: u32 = line
+        .trim_start_matches("grandchild-ready ")
+        .parse()
+        .unwrap();
+    assert_ne!(grandchild, child.id());
+    assert!(process_alive(grandchild));
+    tree.close(&mut child).unwrap();
+    eof.recv_timeout(LIMIT)
+        .expect("grandchild kept the pipe open");
 }
 
 /// The leader exiting does not empty the tree while a grandchild lives.
@@ -583,14 +607,12 @@ fn ctrl_break_is_sent_only_when_chosen() {
     );
     tree.close(&mut child).unwrap();
 
-    // The spawner and its grandchild share the group. A process still
-    // starting is not on the console yet and misses the event, and once the
-    // spawner has exited nothing more is sent, so the grandchild is given
-    // time to start first.
+    // The grandchild reports from its own test body once it has started
+    // with the console inherited from the spawner.
     let options = Options::new().windows_ctrl_break(true);
-    let (mut child, mut tree) = child_tree::spawn_with(&mut fixture("spawner"), &options).unwrap();
-    let (_, eof) = after_marker(child.stdout.take().unwrap(), "spawned");
-    thread::sleep(Duration::from_secs(1));
+    let (mut child, mut tree) =
+        child_tree::spawn_with(&mut fixture("ctrl_break_spawner"), &options).unwrap();
+    let (_, eof) = after_marker(child.stdout.take().unwrap(), "grandchild-ready ");
     if let Err(error) = tree.request_stop() {
         // ERROR_INVALID_HANDLE: this process has no console to send on.
         assert_eq!(error.raw_os_error(), Some(6), "{error}");
@@ -616,11 +638,13 @@ fn ctrl_break_is_sent_only_when_chosen() {
 #[test]
 fn ctrl_break_is_not_sent_after_the_child_exits() {
     let options = Options::new().windows_ctrl_break(true);
-    let (mut child, mut tree) = child_tree::spawn_with(&mut fixture("spawner"), &options).unwrap();
-    let (line, _eof) = after_marker(child.stdout.take().unwrap(), "spawned");
-    let grandchild: u32 = line.split_whitespace().nth(1).unwrap().parse().unwrap();
-    // Let the grandchild reach the console, then end the child alone.
-    thread::sleep(Duration::from_secs(1));
+    let (mut child, mut tree) =
+        child_tree::spawn_with(&mut fixture("ctrl_break_spawner"), &options).unwrap();
+    let (line, _eof) = after_marker(child.stdout.take().unwrap(), "grandchild-ready ");
+    let grandchild: u32 = line
+        .trim_start_matches("grandchild-ready ")
+        .parse()
+        .unwrap();
     kill_pid(child.id());
     child.wait().unwrap();
     if let Err(error) = tree.request_stop() {
