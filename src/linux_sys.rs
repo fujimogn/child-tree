@@ -182,6 +182,7 @@ fn scan_group(pgrp: i32) -> (Vec<(i32, Stat)>, bool) {
         };
         match reader.try_read(pid) {
             Ok(stat) if stat.pgrp == pgrp => members.push((pid, stat)),
+            Err(error) if error.raw_os_error() == Some(Errno::SRCH.raw_os_error()) => {}
             Err(error)
                 if error.kind() == io::ErrorKind::NotFound
                     && Pid::from_raw(pid).is_some_and(|pid| {
@@ -271,62 +272,14 @@ fn delegated(directory: &Path) -> bool {
     )
 }
 
-/// This process's start time, part of every cgroup name it creates.
-fn self_start(namespaces: Namespaces) -> Option<u64> {
-    static START: StartCache = StartCache::new();
-    start_for(
-        &START,
-        getpid().as_raw_nonzero().get(),
-        namespaces.pid,
-        || {
-            let mut text = Vec::new();
-            read_small("/proc/self/stat", &mut text).ok()?;
-            Some(parse_stat(&text)?.start)
-        },
-    )
-}
-
-/// A remembered start time and the PID it belongs to, without a lock: a
-/// child forked without exec while another thread held a lock would inherit
-/// it held and stop for good.
-struct StartCache {
-    /// The PID, 0 while nothing is remembered. Written after `start`.
-    pid: AtomicU64,
-    namespace: AtomicU64,
-    start: AtomicU64,
-}
-
-impl StartCache {
-    const fn new() -> Self {
-        Self {
-            pid: AtomicU64::new(0),
-            namespace: AtomicU64::new(0),
-            start: AtomicU64::new(0),
-        }
-    }
-}
-
-/// The start time of `pid`, remembered in `cache`. A child forked without
-/// exec inherits the cache; its PID differs, so it reads its own. Threads
-/// that race all read and store the same value for the same PID, so reading
-/// again any number of times gives the same result.
-fn start_for(
-    cache: &StartCache,
-    pid: i32,
-    namespace: u64,
-    read_start: impl FnOnce() -> Option<u64>,
-) -> Option<u64> {
-    let key = u64::from(pid.unsigned_abs());
-    if cache.pid.load(Ordering::Acquire) == key
-        && cache.namespace.load(Ordering::Relaxed) == namespace
-    {
-        return Some(cache.start.load(Ordering::Relaxed));
-    }
-    let start = read_start()?;
-    cache.start.store(start, Ordering::Release);
-    cache.namespace.store(namespace, Ordering::Relaxed);
-    cache.pid.store(key, Ordering::Release);
-    Some(start)
+/// Read the start time each time a cgroup is named. Proc reports it in the
+/// reader's time namespace, which can change without a change of PID.
+fn self_start() -> io::Result<u64> {
+    let mut text = Vec::new();
+    read_small("/proc/self/stat", &mut text)?;
+    parse_stat(&text)
+        .map(|stat| stat.start)
+        .ok_or_else(|| io::Error::other("cannot read this process's start time"))
 }
 
 /// Decide where a new tree's cgroup goes. `Ok(Err(reason))` falls back to the
@@ -375,8 +328,7 @@ pub(crate) fn decide(policy: &CgroupPolicy) -> io::Result<Result<Cgroup, Fallbac
         }
     }
     let identity = Namespaces::current().and_then(|namespaces| {
-        let start = self_start(namespaces)
-            .ok_or_else(|| io::Error::other("cannot read this process's start time"))?;
+        let start = self_start()?;
         Ok((namespaces, start))
     });
     let (namespaces, start) = match identity {
@@ -1085,7 +1037,7 @@ fn parse_name(name: &OsStr) -> Option<CgroupOwner> {
 mod tests {
     use std::{ffi::OsStr, fs, process::Command};
 
-    use super::{STAT_READS, decide, parse_name, start_for, stat};
+    use super::{STAT_READS, decide, parse_name};
     use crate::linux::CgroupPolicy;
 
     #[test]
@@ -1094,13 +1046,6 @@ mod tests {
         let alone = b"1 (worker) Z 2 3 3 0 -1 0 0 0 0 0 0 0 0 0 21 1 1 0 319992";
         assert!(!super::parse_stat(with_worker).unwrap().is_zombie());
         assert!(super::parse_stat(alone).unwrap().is_zombie());
-    }
-
-    #[test]
-    fn a_failed_start_read_is_not_cached() {
-        let cache = super::StartCache::new();
-        assert_eq!(start_for(&cache, i32::MAX, 1, || None), None);
-        assert_eq!(cache.pid.load(std::sync::atomic::Ordering::Relaxed), 0);
     }
 
     #[test]
@@ -1121,31 +1066,6 @@ mod tests {
             result.unwrap_err().raw_os_error(),
             Some(super::Errno::PERM.raw_os_error())
         );
-    }
-
-    /// A process forked without exec after its parent spawned a tree reads
-    /// its own start time, so the cgroups it names are not taken for a dead
-    /// owner's.
-    #[test]
-    fn a_forked_process_reads_its_own_start_time() {
-        // Start times are in clock ticks, so the parent's real one may equal
-        // the other process's; a start no process has stands in for it.
-        let parent = i32::try_from(std::process::id()).unwrap();
-        let cache = super::StartCache::new();
-        cache
-            .start
-            .store(u64::MAX, std::sync::atomic::Ordering::Relaxed);
-        cache.pid.store(
-            u64::from(parent.unsigned_abs()),
-            std::sync::atomic::Ordering::Relaxed,
-        );
-        let mut other = Command::new("sleep").arg("5").spawn().unwrap();
-        let pid = i32::try_from(other.id()).unwrap();
-        let expected = stat(pid).unwrap().start;
-        let read = start_for(&cache, pid, 0, || stat(pid).map(|stat| stat.start));
-        other.kill().unwrap();
-        other.wait().unwrap();
-        assert_eq!(read, Some(expected));
     }
 
     /// Moving a child into its cgroup looks only at the processes that can
