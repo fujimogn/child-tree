@@ -8,6 +8,16 @@ three crates are released together with the same version.
 
 ## [Unreleased]
 
+### Fixed
+
+- Linux keeps tracking recorded children and descendants when a restricted
+  `/proc` hides their status. A later cleanup can still reap them (#30).
+
+### Tests
+
+- Windows regression tests distinguish thread enumeration from resume
+  failures and verify that the failed child exits and is reaped (#32).
+
 ## [0.2.3] - 2026-12-20
 
 ### Fixed
