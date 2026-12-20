@@ -49,12 +49,9 @@ fn fixture_role() {
         "orphaner_with_exited_child" => {
             use rustix::process::{Pid, WaitId, WaitIdOptions, waitid};
             io::stdin().read_to_end(&mut Vec::new()).unwrap();
-            #[expect(
-                clippy::zombie_processes,
-                reason = "the parent test adopts and reaps this zombie"
-            )]
             let grandchild = fixture("exit").stdout(Stdio::null()).spawn().unwrap();
             let pid = Pid::from_raw(i32::try_from(grandchild.id()).unwrap()).unwrap();
+            // Observe the exit without reaping it; the parent test adopts it.
             waitid(
                 WaitId::Pid(pid),
                 WaitIdOptions::EXITED | WaitIdOptions::NOWAIT,
