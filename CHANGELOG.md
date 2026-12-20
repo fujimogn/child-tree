@@ -8,6 +8,14 @@ three crates are released together with the same version.
 
 ## [Unreleased]
 
+## [0.2.5]
+
+### Fixed
+
+- On macOS, confirm that an owned process group has disappeared when a
+  signal is refused just as its last member exits. This avoids a spurious
+  `EPERM` from the std and Tokio shutdown APIs.
+
 ## [0.2.4] - 2026-12-20
 
 ### Fixed
@@ -177,7 +185,8 @@ The first release on crates.io. It breaks the 0.1 API; the
 
 First public version, published on GitHub as proctree.
 
-[Unreleased]: https://github.com/fujimogn/child-tree/compare/v0.2.4...HEAD
+[Unreleased]: https://github.com/fujimogn/child-tree/compare/v0.2.5...HEAD
+[0.2.5]: https://github.com/fujimogn/child-tree/compare/v0.2.4...v0.2.5
 [0.2.4]: https://github.com/fujimogn/child-tree/compare/v0.2.3...v0.2.4
 [0.2.3]: https://github.com/fujimogn/child-tree/compare/v0.2.2...v0.2.3
 [0.2.2]: https://github.com/fujimogn/child-tree/compare/v0.2.1...v0.2.2
