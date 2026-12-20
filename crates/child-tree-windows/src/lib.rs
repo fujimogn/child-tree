@@ -10,15 +10,16 @@
 
 use std::{
     io, mem,
-    os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle, RawHandle},
+    os::windows::io::{
+        AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle, RawHandle,
+    },
     ptr,
     time::Duration,
 };
 
 use windows_sys::Win32::{
     Foundation::{
-        DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE, NTSTATUS, STATUS_NO_MORE_ENTRIES,
-        WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
+        HANDLE, NTSTATUS, STATUS_NO_MORE_ENTRIES, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
     },
     System::{
         Console::{CTRL_BREAK_EVENT, GenerateConsoleCtrlEvent},
@@ -30,7 +31,7 @@ use windows_sys::Win32::{
             TerminateJobObject,
         },
         Threading::{
-            CREATE_NEW_PROCESS_GROUP, CREATE_SUSPENDED, GetCurrentProcess, INFINITE, ResumeThread,
+            CREATE_NEW_PROCESS_GROUP, CREATE_SUSPENDED, INFINITE, ResumeThread,
             THREAD_SUSPEND_RESUME, WaitForSingleObject,
         },
     },
@@ -251,26 +252,15 @@ impl Job {
     fn adopt_raw(&self, process: RawHandle, hold: bool) -> Result<Option<OwnedHandle>, AdoptError> {
         // SAFETY: the callers borrow `process` from a child that cannot be
         // reaped during the call, so it is a live process handle throughout.
-        // The duplicate and each thread handle `NtGetNextThread` returns on
-        // success are new and owned exactly once, and are closed on drop; the
-        // handle passed as the cursor stays open until the next call returns.
+        // Each thread handle `NtGetNextThread` returns on success is owned
+        // exactly once, and the cursor stays open until the next call returns.
         unsafe {
             let held = if hold {
-                let mut duplicate: HANDLE = ptr::null_mut();
-                let current = GetCurrentProcess();
-                if DuplicateHandle(
-                    current,
-                    process,
-                    current,
-                    &raw mut duplicate,
-                    0,
-                    0,
-                    DUPLICATE_SAME_ACCESS,
-                ) == 0
-                {
-                    return Err(AdoptError::Hold(io::Error::last_os_error()));
-                }
-                Some(OwnedHandle::from_raw_handle(duplicate))
+                Some(
+                    BorrowedHandle::borrow_raw(process)
+                        .try_clone_to_owned()
+                        .map_err(AdoptError::Hold)?,
+                )
             } else {
                 None
             };
