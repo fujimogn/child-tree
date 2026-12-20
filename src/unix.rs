@@ -219,6 +219,7 @@ impl Tree {
     }
 
     pub(crate) fn request_stop(&mut self) -> io::Result<()> {
+        self.refresh_ledger();
         #[cfg(target_os = "linux")]
         if let Some(cgroup) = &self.cgroup {
             let members = cgroup.signal_members(Signal::TERM);
@@ -346,13 +347,17 @@ impl Tree {
     /// the pending list if the kernel has not released it yet.
     #[cfg(target_os = "linux")]
     pub(crate) fn finish(&mut self) {
-        if let Some(cgroup) = self.cgroup.take()
-            && !cgroup.remove().unwrap_or(false)
-        {
-            linux_sys::push_pending(Pending {
-                cgroup: Some(cgroup.into_path()),
-                ledger: Ledger::default(),
-            });
+        if let Some(cgroup) = self.cgroup.take() {
+            let leader = self.group.as_raw_nonzero().get();
+            cgroup.reap_orphans(&mut self.ledger, leader);
+            let cgroup = (!cgroup.remove().unwrap_or(false)).then_some(cgroup);
+            if cgroup.is_some() || !self.ledger.is_empty() {
+                linux_sys::push_pending(Pending {
+                    cgroup,
+                    leader,
+                    ledger: std::mem::take(&mut self.ledger),
+                });
+            }
         }
         linux_sys::drain_pending();
     }
@@ -531,10 +536,14 @@ impl Drop for Tree {
                 let _ = cgroup.kill();
             }
             let _ = self.signal(Signal::KILL);
-            let cgroup = self.cgroup.take().map(Cgroup::into_path);
+            let cgroup = self.cgroup.take();
             let ledger = std::mem::take(&mut self.ledger);
             if cgroup.is_some() || !ledger.is_empty() {
-                linux_sys::push_pending(Pending { cgroup, ledger });
+                linux_sys::push_pending(Pending {
+                    cgroup,
+                    leader: self.group.as_raw_nonzero().get(),
+                    ledger,
+                });
             }
         }
         #[cfg(not(target_os = "linux"))]

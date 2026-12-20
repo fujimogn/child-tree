@@ -490,8 +490,33 @@ impl Cgroup {
         remove(&self.path)
     }
 
-    pub(crate) fn into_path(self) -> PathBuf {
-        self.path
+    /// Exited members disappear from cgroup.procs before being reaped.
+    /// Their proc entries still give their parent and cgroup while the
+    /// directory exists. Select only children of this subreaper.
+    pub(crate) fn reap_orphans(&self, ledger: &mut Ledger, leader: i32) {
+        if !SUBREAPER.load(Ordering::Acquire) {
+            return;
+        }
+        let Ok(entries) = fs::read_dir("/proc") else {
+            return;
+        };
+        let me = getpid().as_raw_nonzero().get();
+        let mut reader = StatReader::default();
+        let orphans = entries
+            .flatten()
+            .filter_map(|entry| entry.file_name().to_str()?.parse::<i32>().ok())
+            .filter(|&pid| pid != leader)
+            .filter_map(|pid| {
+                let stat = reader.read(pid)?;
+                (stat.ppid == me && stat.is_zombie()).then_some((pid, stat.start))
+            })
+            .filter(|&(pid, _)| Pid::from_raw(pid).is_some_and(|pid| self.holds(pid)));
+        for identity in orphans {
+            if !ledger.entries.contains(&identity) {
+                ledger.entries.push(identity);
+            }
+        }
+        ledger.reap();
     }
 
     /// Move every member back to this process's cgroup, where the tree's
@@ -768,7 +793,8 @@ impl Ledger {
 /// Cleanup that `Drop` left: a cgroup to remove and members to reap.
 #[derive(Debug)]
 pub(crate) struct Pending {
-    pub(crate) cgroup: Option<PathBuf>,
+    pub(crate) cgroup: Option<Cgroup>,
+    pub(crate) leader: i32,
     pub(crate) ledger: Ledger,
 }
 
@@ -776,11 +802,13 @@ impl Pending {
     /// True once nothing is left to do.
     fn retry(&mut self) -> bool {
         self.ledger.reap();
-        if let Some(path) = &self.cgroup
-            && !populated(path).unwrap_or(true)
-            && remove(path).unwrap_or(false)
+        if let Some(cgroup) = &self.cgroup
+            && !cgroup.populated().unwrap_or(true)
         {
-            self.cgroup = None;
+            cgroup.reap_orphans(&mut self.ledger, self.leader);
+            if cgroup.remove().unwrap_or(false) {
+                self.cgroup = None;
+            }
         }
         self.cgroup.is_none() && self.ledger.is_empty()
     }

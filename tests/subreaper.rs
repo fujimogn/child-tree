@@ -4,7 +4,7 @@
 #![cfg(target_os = "linux")]
 
 use std::{
-    io::{BufRead, BufReader},
+    io::{self, BufRead, BufReader, Read},
     process::{Command, Stdio},
     thread,
     time::{Duration, Instant},
@@ -33,6 +33,7 @@ fn fixture_role() {
         return;
     };
     match role.as_str() {
+        "exit" => std::process::exit(0),
         "sleeper" => loop {
             thread::sleep(Duration::from_secs(3600));
         },
@@ -42,6 +43,23 @@ fn fixture_role() {
             let mut grandchild = fixture("sleeper");
             grandchild.stdout(Stdio::null());
             let grandchild = grandchild.spawn().unwrap();
+            println!("orphan {}", grandchild.id());
+            std::process::exit(0)
+        }
+        "orphaner_with_exited_child" => {
+            use rustix::process::{Pid, WaitId, WaitIdOptions, waitid};
+            io::stdin().read_to_end(&mut Vec::new()).unwrap();
+            #[expect(
+                clippy::zombie_processes,
+                reason = "the parent test adopts and reaps this zombie"
+            )]
+            let grandchild = fixture("exit").stdout(Stdio::null()).spawn().unwrap();
+            let pid = Pid::from_raw(i32::try_from(grandchild.id()).unwrap()).unwrap();
+            waitid(
+                WaitId::Pid(pid),
+                WaitIdOptions::EXITED | WaitIdOptions::NOWAIT,
+            )
+            .unwrap();
             println!("orphan {}", grandchild.id());
             std::process::exit(0)
         }
@@ -127,4 +145,42 @@ fn subreaper_reaps_an_orphan_left_outside_the_cgroup() {
         "close waited for the zombie"
     );
     assert_eq!(ppid(stray), None, "the stray was not reaped");
+}
+
+#[test]
+#[ignore = "needs a delegated cgroup: CHILD_TREE_TEST_CGROUP=1 cargo test -- --include-ignored"]
+fn subreaper_reaps_zombies_that_were_never_listed_in_cgroup_procs() {
+    assert!(std::env::var_os("CHILD_TREE_TEST_CGROUP").is_some());
+    linux::enable_subreaper().unwrap();
+    let mut command = fixture("orphaner_with_exited_child");
+    command.stdin(Stdio::piped());
+    let (mut child, tree) = child_tree::spawn(&mut command).unwrap();
+    let cgroup = tree.cgroup_path().expect("no cgroup backend");
+    drop(child.stdin.take());
+    let orphan: u32 = BufReader::new(child.stdout.take().unwrap())
+        .lines()
+        .find_map(|line| line.ok()?.split_once("orphan ")?.1.trim().parse().ok())
+        .expect("no orphan PID");
+    child.wait().unwrap();
+    assert_eq!(ppid(orphan), Some(std::process::id()));
+    let member_path = std::fs::read_to_string(format!("/proc/{orphan}/cgroup")).unwrap();
+    let member_name = member_path
+        .trim()
+        .strip_prefix("0::")
+        .unwrap()
+        .trim_start_matches('/');
+    assert!(cgroup.ends_with(member_name), "{cgroup:?}: {member_path:?}");
+    let pids = std::fs::read_to_string(cgroup.join("cgroup.procs")).unwrap();
+    assert!(!pids.lines().any(|pid| pid.parse() == Ok(orphan)));
+    tree.close(&mut child).unwrap();
+    let was_reaped = ppid(orphan).is_none();
+    if !was_reaped {
+        use rustix::process::{Pid, WaitOptions, waitpid};
+        let orphan = Pid::from_raw(i32::try_from(orphan).unwrap()).unwrap();
+        waitpid(Some(orphan), WaitOptions::NOHANG).unwrap();
+    }
+    assert!(
+        was_reaped,
+        "the previously unobserved orphan was not reaped"
+    );
 }
