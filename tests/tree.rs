@@ -162,7 +162,7 @@ fn kill_reaches_grandchild() {
 
 #[test]
 fn ready_marker_identifies_the_running_grandchild() {
-    let (mut child, mut tree) = child_tree::spawn(&mut fixture("ctrl_break_spawner")).unwrap();
+    let (mut child, tree) = child_tree::spawn(&mut fixture("ctrl_break_spawner")).unwrap();
     let (line, eof) = after_marker(child.stdout.take().unwrap(), "grandchild-ready ");
     let grandchild: u32 = line
         .trim_start_matches("grandchild-ready ")
