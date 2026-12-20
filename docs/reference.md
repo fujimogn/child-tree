@@ -57,7 +57,11 @@ Call `linux::sweep_stale_cgroups()` at startup to remove cgroups left by an
 owner that crashed. With cgroups created by 0.2.1 or later, the sweep can
 stop remaining members when the owner has exited and its PID and time
 namespaces match the caller's. Older cgroups are removed only when they
-are empty. `linux::enable_subreaper()` (Linux 5.4+) makes orphaned members of
+are empty. If `/proc` visibility restrictions such as `hidepid=2` prevent
+the sweep from establishing an owner's identity in the caller's namespaces,
+the sweep leaves that cgroup alone.
+
+`linux::enable_subreaper()` (Linux 5.4+) makes orphaned members of
 a tree your children so the tree can reap them; it is process-wide and
 permanent.
 
@@ -212,9 +216,8 @@ Windows varies most between runs.
 | [`child-tree-macos`](https://github.com/fujimogn/child-tree/blob/HEAD/crates/child-tree-macos) | read-only macOS process observations (group members, start time, zombie state, a wait for exit); `child-tree` uses it on macOS to count members, to tell a group of zombies and to wake when the child exits |
 
 `child-tree` itself has no `unsafe` code. The two OS crates keep `unsafe` in a
-few small functions, each a single block around the system calls it wraps:
-child-tree-windows in eight and in the declaration of `NtGetNextThread`,
-child-tree-macos in four. [`tests/unsafe_scope.rs`](https://github.com/fujimogn/child-tree/blob/HEAD/tests/unsafe_scope.rs)
+few small functions around system calls and the handle conversions they need.
+child-tree-windows also declares `NtGetNextThread`. [`tests/unsafe_scope.rs`](https://github.com/fujimogn/child-tree/blob/HEAD/tests/unsafe_scope.rs)
 reads the sources and fails on any other `unsafe`.
 
 ## Not included
