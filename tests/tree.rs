@@ -363,6 +363,29 @@ fn extra_creation_flags_are_kept() {
     wait_empty(&mut tree, &mut child);
 }
 
+#[cfg(windows)]
+#[test]
+fn a_command_can_be_reused_without_suspending_the_next_child() {
+    let mut command = fixture("until_stdin_closes");
+    let (mut child, tree) = child_tree::spawn(&mut command).unwrap();
+    tree.close(&mut child).unwrap();
+
+    let mut child = command.spawn().unwrap();
+    let until = Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() >= until {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("the reused Command started a suspended child");
+        }
+        thread::sleep(Duration::from_millis(10));
+    };
+    assert!(status.success());
+}
+
 /// A group left with only a zombie, whose parent is not in the tree, is
 /// reported as `Unreaped`, and `close` ends instead of timing out.
 #[cfg(unix)]

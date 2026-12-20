@@ -379,7 +379,8 @@ impl Options {
 
     /// Windows creation flags to add to child-tree's own (suspended start and
     /// a new process group). Set them here, not with
-    /// `CommandExt::creation_flags`, which [`spawn`] replaces.
+    /// `CommandExt::creation_flags`, which [`spawn`] replaces. The command's
+    /// flags are cleared afterwards so it can spawn without our flags.
     pub fn windows_creation_flags(mut self, flags: u32) -> Self {
         self.windows_creation_flags = flags;
         self

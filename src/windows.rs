@@ -53,7 +53,9 @@ impl Tree {
 
 pub(crate) fn spawn(command: &mut Command, options: &Options) -> io::Result<(Child, Tree)> {
     let job = Job::new_kill_on_close()?;
-    let mut child = command.creation_flags(creation_flags(options)).spawn()?;
+    let child = command.creation_flags(creation_flags(options)).spawn();
+    command.creation_flags(0);
+    let mut child = child?;
     if let Err(error) = job.adopt(&child) {
         let _ = child.kill();
         let _ = child.wait();
@@ -85,7 +87,9 @@ pub(crate) fn spawn_tokio(
     options: &Options,
 ) -> io::Result<(tokio::process::Child, Tree)> {
     let job = Job::new_kill_on_close()?;
-    let mut child = command.creation_flags(creation_flags(options)).spawn()?;
+    let child = command.creation_flags(creation_flags(options)).spawn();
+    command.creation_flags(0);
+    let mut child = child?;
     let handle = match job.adopt_tokio_child(&child) {
         Ok(handle) => handle,
         Err(error) => {
