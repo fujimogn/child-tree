@@ -200,7 +200,14 @@ fn rust_files(dir: &Path) -> Vec<PathBuf> {
 }
 
 fn assert_no_unsafe(dir: &str) {
+    assert_no_unsafe_except(dir, &[]);
+}
+
+fn assert_no_unsafe_except(dir: &str, listed: &[&str]) {
     for path in rust_files(Path::new(dir)) {
+        if listed.iter().any(|file| path == Path::new(file)) {
+            continue;
+        }
         assert_eq!(sites(path.to_str().unwrap()), [], "{}", path.display());
     }
 }
@@ -286,6 +293,25 @@ fn child_tree_windows_keeps_unsafe_to_its_system_calls() {
     ];
     expected.sort();
     assert_eq!(sites("crates/child-tree-windows/src/lib.rs"), expected);
+    let adoption_tests = "crates/child-tree-windows/src/adoption_tests.rs";
+    let mut test_sites = vec![
+        with_calls(
+            "block",
+            "duplicate_with_access",
+            &["DuplicateHandle", "GetCurrentProcess", "as_raw_handle"],
+        ),
+        with_calls(
+            "block",
+            "duplicate_with_access",
+            &["OwnedHandle::from_raw_handle"],
+        ),
+    ];
+    test_sites.sort();
+    assert_eq!(sites(adoption_tests), test_sites);
+    assert_no_unsafe_except(
+        "crates/child-tree-windows/src",
+        &["crates/child-tree-windows/src/lib.rs", adoption_tests],
+    );
 }
 
 #[test]
