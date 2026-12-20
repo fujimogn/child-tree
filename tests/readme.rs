@@ -17,7 +17,9 @@ fn readmes_follow_cargo_versions() {
         let text = match fs::read_to_string(root.join(file)) {
             Ok(text) => text,
             // The published root package omits the two subcrate directories.
-            Err(error) if file != "README.md" && error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) if file != "README.md" && error.kind() == io::ErrorKind::NotFound => {
+                continue;
+            }
             Err(error) => panic!("{file}: cannot read README: {error}"),
         };
         let mut checked_dependency = false;
