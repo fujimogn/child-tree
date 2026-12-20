@@ -5,34 +5,17 @@
 //! pipe open, so EOF on that pipe means every inheriting process is gone.
 
 use std::{
-    io::{self, BufRead, BufReader, Read},
-    process::{Child, ChildStdout, Command, Stdio},
+    io::{self, Read},
+    process::{Child, Command, Stdio},
     sync::mpsc,
     thread,
     time::{Duration, Instant},
 };
 
+mod common;
+use common::{LIMIT, ROLE, after_marker, fixture, sleep_forever, wait_empty};
+
 use child_tree::{Backend, Escapes, Options, Tree, TreeState};
-
-const ROLE: &str = "CHILD_TREE_ROLE";
-const LIMIT: Duration = Duration::from_secs(20);
-
-fn fixture(role: &str) -> Command {
-    let mut command = Command::new(std::env::current_exe().unwrap());
-    command
-        .args(["--exact", "fixture_role", "--nocapture", "--test-threads=1"])
-        .env(ROLE, role)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    command
-}
-
-fn sleep_forever() -> ! {
-    loop {
-        thread::sleep(Duration::from_secs(3600));
-    }
-}
 
 /// Fixture entry point; a no-op unless re-executed with `CHILD_TREE_ROLE`.
 #[test]
@@ -107,43 +90,6 @@ fn fixture_role() {
             std::process::exit(0)
         }
         other => panic!("unknown role {other}"),
-    }
-}
-
-/// Read lines until one starting with `marker`, then hand the rest of the
-/// pipe to a reader thread that reports EOF. Returns the marker line.
-fn after_marker(stdout: ChildStdout, marker: &str) -> (String, mpsc::Receiver<()>) {
-    let (found, seen) = mpsc::channel();
-    let (sender, receiver) = mpsc::channel();
-    let marker = marker.to_owned();
-    thread::spawn(move || {
-        let mut reader = BufReader::new(stdout);
-        let mut line = String::new();
-        loop {
-            line.clear();
-            if reader.read_line(&mut line).unwrap_or(0) == 0 {
-                return;
-            }
-            // libtest prints `test fixture_role ... ` without a newline first.
-            if let Some(at) = line.find(&marker) {
-                let _ = found.send(line[at..].trim_end().to_owned());
-                break;
-            }
-        }
-        let _ = reader.read_to_end(&mut Vec::new());
-        let _ = sender.send(());
-    });
-    let line = seen
-        .recv_timeout(LIMIT)
-        .expect("fixture did not report its marker");
-    (line, receiver)
-}
-
-fn wait_empty(tree: &mut Tree, child: &mut Child) {
-    let until = Instant::now() + LIMIT;
-    while tree.state(child).unwrap() == TreeState::Running {
-        assert!(Instant::now() < until, "tree did not empty");
-        thread::sleep(Duration::from_millis(5));
     }
 }
 
@@ -230,26 +176,7 @@ async fn tokio_stop_with_an_unbounded_grace_waits_for_the_tree() {
 /// A tree that outlives the grace period is forced.
 #[test]
 fn stop_forces_after_grace() {
-    #[cfg(unix)]
-    let mut command = {
-        // Ignore SIGTERM, so only the forced stop ends it.
-        let mut command = Command::new("/bin/sh");
-        command.args(["-c", "trap '' TERM; echo ignoring; exec sleep 3600"]);
-        command.stdout(Stdio::piped());
-        command
-    };
-    #[cfg(windows)]
-    let mut command = {
-        let mut command = fixture("spawner");
-        command.stdout(Stdio::piped());
-        command
-    };
-    let (mut child, mut tree) = child_tree::spawn(&mut command).unwrap();
-    // Wait until the fixture ignores SIGTERM (Unix) or holds a grandchild.
-    #[cfg(unix)]
-    let _ready = after_marker(child.stdout.take().unwrap(), "ignoring");
-    #[cfg(windows)]
-    let _ready = after_marker(child.stdout.take().unwrap(), "spawned");
+    let (mut child, mut tree, _eof) = ignoring_the_request();
     let started = Instant::now();
     let stopped = tree.stop(&mut child, Duration::from_millis(200)).unwrap();
     assert!(stopped.forced);

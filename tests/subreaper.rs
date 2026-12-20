@@ -12,19 +12,9 @@ use std::{
 
 use child_tree::{TreeState, linux};
 
-const ROLE: &str = "CHILD_TREE_ROLE";
-const LIMIT: Duration = Duration::from_secs(20);
-
-fn fixture(role: &str) -> Command {
-    let mut command = Command::new(std::env::current_exe().unwrap());
-    command
-        .args(["--exact", "fixture_role", "--nocapture", "--test-threads=1"])
-        .env(ROLE, role)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    command
-}
+#[allow(dead_code)] // The readers are used by the other fixture binaries.
+mod common;
+use common::{LIMIT, ROLE, fixture, sleep_forever};
 
 /// Fixture entry point; a no-op unless re-executed with `CHILD_TREE_ROLE`.
 #[test]
@@ -34,9 +24,7 @@ fn fixture_role() {
     };
     match role.as_str() {
         "exit" => std::process::exit(0),
-        "sleeper" => loop {
-            thread::sleep(Duration::from_secs(3600));
-        },
+        "sleeper" => sleep_forever(),
         // Leave a grandchild in the group, report, and exit: the grandchild
         // becomes an orphan of the subreaper.
         "orphaner" => {

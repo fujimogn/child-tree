@@ -10,20 +10,18 @@
 #![cfg(target_os = "linux")]
 
 use std::{
-    io::{BufRead, BufReader, Read},
     os::fd::AsFd,
     path::PathBuf,
-    process::{Child, ChildStdout, Command, Stdio},
-    sync::mpsc,
+    process::{Command, Stdio},
     thread,
     time::{Duration, Instant},
 };
 
-use child_tree::{Backend, Escapes, FallbackReason, Options, Tree, TreeState, linux};
-use rustix::process::{Pid, PidfdFlags, WaitId, WaitIdOptions, pidfd_open, waitid};
+mod common;
+use common::{LIMIT, ROLE, after_marker, fixture, sleep_forever, wait_empty};
 
-const ROLE: &str = "CHILD_TREE_ROLE";
-const LIMIT: Duration = Duration::from_secs(20);
+use child_tree::{Backend, Escapes, FallbackReason, Options, TreeState, linux};
+use rustix::process::{Pid, PidfdFlags, WaitId, WaitIdOptions, pidfd_open, waitid};
 
 /// Held by the tests that call `sweep_stale_cgroups`, so that one test's
 /// sweep does not remove the stale cgroup another test is setting up.
@@ -49,23 +47,6 @@ fn require_cgroup() {
     );
 }
 
-fn fixture(role: &str) -> Command {
-    let mut command = Command::new(std::env::current_exe().unwrap());
-    command
-        .args(["--exact", "fixture_role", "--nocapture", "--test-threads=1"])
-        .env(ROLE, role)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    command
-}
-
-fn sleep_forever() -> ! {
-    loop {
-        thread::sleep(Duration::from_secs(3600));
-    }
-}
-
 /// Fixture entry point; a no-op unless re-executed with `CHILD_TREE_ROLE`.
 #[test]
 fn fixture_role() {
@@ -85,38 +66,6 @@ fn fixture_role() {
             sleep_forever()
         }
         other => panic!("unknown role {other}"),
-    }
-}
-
-fn after_marker(stdout: ChildStdout, marker: &str) -> (String, mpsc::Receiver<()>) {
-    let (found, seen) = mpsc::channel();
-    let (sender, receiver) = mpsc::channel();
-    let marker = marker.to_owned();
-    thread::spawn(move || {
-        let mut reader = BufReader::new(stdout);
-        let mut line = String::new();
-        loop {
-            line.clear();
-            if reader.read_line(&mut line).unwrap_or(0) == 0 {
-                return;
-            }
-            if let Some(at) = line.find(&marker) {
-                let _ = found.send(line[at..].trim_end().to_owned());
-                break;
-            }
-        }
-        let _ = reader.read_to_end(&mut Vec::new());
-        let _ = sender.send(());
-    });
-    let line = seen.recv_timeout(LIMIT).expect("no marker");
-    (line, receiver)
-}
-
-fn wait_empty(tree: &mut Tree, child: &mut Child) {
-    let until = Instant::now() + LIMIT;
-    while tree.state(child).unwrap() == TreeState::Running {
-        assert!(Instant::now() < until, "tree did not empty");
-        thread::sleep(Duration::from_millis(5));
     }
 }
 
