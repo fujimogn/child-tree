@@ -22,6 +22,94 @@ fn ledger_keeps_a_member_when_proc_read_temporarily_fails() {
 }
 
 #[test]
+fn later_cleanup_reaps_an_orphan_after_a_temporary_read_error() {
+    use std::{
+        os::fd::{AsFd, OwnedFd},
+        thread,
+        time::{Duration, Instant},
+    };
+
+    use rustix::process::{
+        Pid, PidfdFlags, Signal, WaitId, WaitIdOptions, getpid, pidfd_open, pidfd_send_signal,
+        waitid,
+    };
+
+    const FIXTURE: &str = "CHILD_TREE_ORPHAN_REAP_FIXTURE";
+    if std::env::var_os(FIXTURE).is_none() {
+        // Becoming a subreaper changes the process, so isolate it from other tests.
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "linux_sys::tests::later_cleanup_reaps_an_orphan_after_a_temporary_read_error",
+            ])
+            .env(FIXTURE, "1")
+            .status()
+            .unwrap();
+        assert!(status.success(), "subreaper fixture failed: {status}");
+        return;
+    }
+
+    struct Orphan(OwnedFd);
+    impl Drop for Orphan {
+        fn drop(&mut self) {
+            let _ = pidfd_send_signal(&self.0, Signal::KILL);
+            let _ = waitid(WaitId::PidFd(self.0.as_fd()), WaitIdOptions::EXITED);
+        }
+    }
+
+    super::enable_subreaper().unwrap();
+    let parent = Command::new("/bin/sh")
+        .args(["-c", "sleep 10 </dev/null >/dev/null 2>&1 & echo $!"])
+        .output()
+        .unwrap();
+    assert!(parent.status.success());
+    let raw: i32 = String::from_utf8(parent.stdout)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let orphan = Orphan(pidfd_open(Pid::from_raw(raw).unwrap(), PidfdFlags::empty()).unwrap());
+    let me = getpid().as_raw_nonzero().get();
+    assert_eq!(super::StatReader::default().read(raw).unwrap().ppid, me);
+
+    let mut ledger = super::Ledger::default();
+    ledger.record([raw], 0);
+    ledger.reap_with(|_| Err(super::Errno::MFILE.into()));
+    assert!(
+        !ledger.is_empty(),
+        "a failed read discarded the running orphan"
+    );
+
+    pidfd_send_signal(&orphan.0, Signal::KILL).unwrap();
+    let until = Instant::now() + Duration::from_secs(5);
+    while waitid(
+        WaitId::PidFd(orphan.0.as_fd()),
+        WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT,
+    )
+    .unwrap()
+    .is_none()
+    {
+        assert!(Instant::now() < until, "the fixture did not exit");
+        thread::sleep(Duration::from_millis(1));
+    }
+    ledger.reap_with(|_| Err(super::Errno::MFILE.into()));
+    assert!(!ledger.is_empty(), "a failed read discarded the zombie");
+
+    ledger.reap();
+    assert!(
+        ledger.is_empty(),
+        "the restored read did not clear the ledger"
+    );
+    assert!(matches!(
+        waitid(
+            WaitId::PidFd(orphan.0.as_fd()),
+            WaitIdOptions::EXITED | WaitIdOptions::NOHANG
+        ),
+        Err(super::Errno::CHILD)
+    ));
+}
+
+#[test]
 fn a_zombie_leader_with_a_running_worker_is_not_a_zombie_process() {
     let with_worker = b"1 (worker) Z 2 3 3 0 -1 0 0 0 0 0 0 0 0 0 21 1 2 0 319992";
     let alone = b"1 (worker) Z 2 3 3 0 -1 0 0 0 0 0 0 0 0 0 21 1 1 0 319992";
