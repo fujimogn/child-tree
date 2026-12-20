@@ -134,6 +134,7 @@ them in.
 Fixed values, which cannot be changed:
 
 - Polling while waiting starts at 50 µs and doubles up to 10 ms.
+- Tokio rechecks the child's exit status at least every 100 ms while waiting.
 - While only live members are left in a process group, the check for a group
   of zombies, which on Linux reads every process, runs on the 1st, 2nd, 4th
   and 8th look at the tree and then on every 16th.

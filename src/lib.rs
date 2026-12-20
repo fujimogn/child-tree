@@ -44,55 +44,14 @@ pub mod tokio;
 
 #[cfg(target_os = "linux")]
 mod linux_sys;
+mod wait;
+use wait::{DRAIN_LIMIT, Deadline, Limit, Poll, pause, remaining};
 #[cfg(unix)]
 #[path = "unix.rs"]
 mod sys;
 #[cfg(windows)]
 #[path = "windows.rs"]
 mod sys;
-
-/// The default of [`Options::drain_limit`].
-const DRAIN_LIMIT: Duration = Duration::from_secs(5);
-
-/// A limit kept in a tree as nanoseconds, in 8 bytes instead of a
-/// `Duration`'s 16: a tree and a `Child` together then stay within 128
-/// bytes, which the compiler moves without a call to `memcpy`. A limit
-/// beyond `u64::MAX` nanoseconds, about 584 years, means no limit.
-#[derive(Clone, Copy, Debug)]
-struct Limit(u64);
-
-impl Limit {
-    fn new(limit: Duration) -> Self {
-        Self(u64::try_from(limit.as_nanos()).unwrap_or(u64::MAX))
-    }
-
-    fn get(self) -> Duration {
-        if self.0 == u64::MAX {
-            Duration::MAX
-        } else {
-            Duration::from_nanos(self.0)
-        }
-    }
-}
-
-/// Waits between emptiness checks: short at first, since a killed tree
-/// usually empties within a millisecond, then doubling up to 10 ms.
-struct Poll(Duration);
-
-impl Poll {
-    const FIRST: Duration = Duration::from_micros(50);
-    const MAX: Duration = Duration::from_millis(10);
-
-    fn new() -> Self {
-        Self(Self::FIRST)
-    }
-
-    fn next(&mut self) -> Duration {
-        let wait = self.0;
-        self.0 = (self.0 * 2).min(Self::MAX);
-        wait
-    }
-}
 
 /// The mechanism that holds a tree.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -558,17 +517,13 @@ impl Tree {
     ) -> io::Result<()> {
         // The caller has checked that the child is still unreaped. Its PID
         // therefore identifies it throughout the OS wait.
-        let left = deadline.map_or(Duration::MAX, |at| {
-            at.saturating_duration_since(Instant::now())
-        });
+        let left = remaining(deadline, Duration::MAX);
         if self.inner.wait_leader(child, left) && child.try_wait()?.is_some() {
             return Ok(());
         }
         // A wait can finish before the child can be reaped. Back off if it
         // did, or if there was no OS wait implementation.
-        let wait = deadline.map_or(fallback, |at| {
-            fallback.min(at.saturating_duration_since(Instant::now()))
-        });
+        let wait = remaining(deadline, fallback).min(fallback);
         if !wait.is_zero() {
             thread::sleep(wait);
         }
@@ -662,39 +617,6 @@ impl Tree {
                 "the child does not lead this tree",
             )),
             _ => Ok(()),
-        }
-    }
-}
-
-/// A deadline `limit` from the first time it is asked for, so that a wait
-/// that ends at once never reads the clock. A limit too long to add to the
-/// clock is no deadline.
-struct Deadline {
-    limit: Duration,
-    at: Option<Option<Instant>>,
-}
-
-impl Deadline {
-    fn after(limit: Duration) -> Self {
-        Self { limit, at: None }
-    }
-
-    fn get(&mut self) -> Option<Instant> {
-        *self
-            .at
-            .get_or_insert_with(|| Instant::now().checked_add(self.limit))
-    }
-}
-
-/// The next wait of `poll`, cut to what is left before `deadline`; `None`
-/// once the deadline has passed. No deadline means no limit.
-fn pause(poll: &mut Poll, deadline: Option<Instant>) -> Option<Duration> {
-    let wait = poll.next();
-    match deadline {
-        None => Some(wait),
-        Some(deadline) => {
-            let left = deadline.checked_duration_since(Instant::now())?;
-            (!left.is_zero()).then(|| wait.min(left))
         }
     }
 }

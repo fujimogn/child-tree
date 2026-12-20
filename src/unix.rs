@@ -19,10 +19,10 @@ use std::{
 
 use rustix::process::{Pid, Signal, kill_process_group, test_kill_process_group};
 
-#[cfg(target_os = "linux")]
 use crate::FallbackReason;
 #[cfg(target_os = "linux")]
 use crate::linux_sys::{self, Cgroup, Ledger, Pending};
+use crate::wait::Scan;
 use crate::{Backend, Containment, Escapes, Options, TreeState};
 
 #[derive(Debug)]
@@ -449,25 +449,6 @@ fn cgroup_kill_result(cgroup: io::Result<()>, group: io::Result<()>) -> io::Resu
             Ok(())
         }
         result => result.and(cgroup),
-    }
-}
-
-/// Spaces out the scans for zombies, which read every process on Linux:
-/// counting the calls that would scan, it scans on the 1st, 2nd, 4th and
-/// 8th, then on every 16th. A count, not a clock, keeps the tree small and
-/// reads no time; with the waits' backoff the 16th call comes after about
-/// 160 ms at most.
-#[derive(Debug)]
-struct Scan(u32);
-
-impl Scan {
-    fn new() -> Self {
-        Self(0)
-    }
-
-    fn due(&mut self) -> bool {
-        self.0 = self.0.saturating_add(1);
-        self.0.is_power_of_two() && self.0 <= 8 || self.0.is_multiple_of(16)
     }
 }
 

@@ -24,6 +24,7 @@ use std::{io, path::Path, process::ExitStatus, time::Duration};
 
 use ::tokio::process::{Child, ChildStdin, Command};
 
+use crate::wait::{TOKIO_RECHECK, remaining};
 use crate::{
     Containment, Deadline, DetachError, Options, Poll, Stopped, TreeState, drain_timeout, pause,
 };
@@ -192,7 +193,6 @@ impl Drop for WaitingChild<'_> {
 }
 
 async fn wait_child(child: &mut Child, deadline: &mut Deadline) -> io::Result<Option<ExitStatus>> {
-    const RECHECK: Duration = Duration::from_millis(100);
     let deadline = deadline.get();
     let stdin = child.stdin.take();
     let waiting = WaitingChild { child, stdin };
@@ -203,10 +203,7 @@ async fn wait_child(child: &mut Child, deadline: &mut Deadline) -> io::Result<Op
         // Tokio's clock may be paused, and some platforms rely on a child
         // exit notification. Recheck the child and the real deadline between
         // bounded waits.
-        let wait = deadline.map_or(RECHECK, |at| {
-            at.saturating_duration_since(std::time::Instant::now())
-                .min(RECHECK)
-        });
+        let wait = remaining(deadline, TOKIO_RECHECK).min(TOKIO_RECHECK);
         if wait.is_zero() {
             return Ok(None);
         }
