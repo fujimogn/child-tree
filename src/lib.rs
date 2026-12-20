@@ -693,7 +693,7 @@ mod tests {
     #[cfg(unix)]
     fn exited_tree() -> (Child, Tree) {
         let options = Options::new().cgroup(linux::CgroupPolicy::Off);
-        let (mut child, tree) = spawn_with(&mut Command::new("/usr/bin/true"), &options).unwrap();
+        let (mut child, tree) = spawn_with(&mut Command::new("true"), &options).unwrap();
         child.wait().unwrap();
         (child, tree)
     }

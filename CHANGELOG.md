@@ -8,6 +8,10 @@ three crates are released together with the same version.
 
 ## [Unreleased]
 
+### Fixed
+
+- Check the tree wait deadline between process scans while allowing the first observation to complete.
+
 ## [0.2.2] - 2026-12-20
 
 ### Added

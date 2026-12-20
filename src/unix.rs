@@ -274,13 +274,6 @@ impl Tree {
         self.refresh_ledger();
         #[cfg(target_os = "linux")]
         {
-            if remaining(deadline, Duration::MAX).is_zero() {
-                if self.cgroup.is_none() {
-                    return self.group_state(deadline);
-                }
-                self.remember_vanished_group();
-                return Ok(TreeState::Running);
-            }
             self.ledger.reap();
             // A cgroup does not count zombies as members.
             if let Some(cgroup) = &self.cgroup
@@ -288,20 +281,15 @@ impl Tree {
             {
                 // Remember a vanished process group even while a member
                 // outside that group keeps the cgroup alive.
-                self.remember_vanished_group();
+                if self.settled.is_none()
+                    && test_kill_process_group(self.group) == Err(rustix::io::Errno::SRCH)
+                {
+                    self.settled = Some(TreeState::Empty);
+                }
                 return Ok(TreeState::Running);
             }
         }
         self.group_state(deadline)
-    }
-
-    #[cfg(target_os = "linux")]
-    fn remember_vanished_group(&mut self) {
-        if self.settled.is_none()
-            && test_kill_process_group(self.group) == Err(rustix::io::Errno::SRCH)
-        {
-            self.settled = Some(TreeState::Empty);
-        }
     }
 
     /// The state of the process group, remembered once settled so that a
@@ -329,22 +317,16 @@ impl Tree {
     /// `Unreaped` when every member of the group is a zombie, settled so
     /// that no signal is sent again; otherwise `Running`.
     fn zombies_only(&mut self, deadline: Option<Instant>) -> io::Result<TreeState> {
-        if remaining(deadline, Duration::MAX).is_zero() || !self.scan.due() {
-            return Ok(TreeState::Running);
-        }
         let group = self.group_id();
-        // A scan reads each member at a different moment, so it is not a
-        // snapshot: a member that forks while the scan passes may be missed.
-        // Settling is final, so a second scan must agree.
-        match observation::group_zombies(group)
-            .filter(|&zombies| zombies && !remaining(deadline, Duration::MAX).is_zero())
-            .and_then(|_| observation::group_zombies(group))
-        {
-            Some(true) => {
-                self.settled = Some(TreeState::Unreaped);
-                Ok(TreeState::Unreaped)
-            }
-            _ => Ok(TreeState::Running),
+        if confirm_zombies(
+            &mut self.scan,
+            || remaining(deadline, Duration::MAX).is_zero(),
+            || observation::group_zombies(group),
+        ) {
+            self.settled = Some(TreeState::Unreaped);
+            Ok(TreeState::Unreaped)
+        } else {
+            Ok(TreeState::Running)
         }
     }
 
@@ -465,6 +447,38 @@ impl Tree {
             Err(error) => Err(error.into()),
         }
     }
+}
+
+// A scan is not a snapshot. Settling is final, so a second scan must agree.
+fn confirm_zombies(
+    scan: &mut Scan,
+    mut expired: impl FnMut() -> bool,
+    mut observe: impl FnMut() -> Option<bool>,
+) -> bool {
+    !expired() && scan.due() && observe() == Some(true) && !expired() && observe() == Some(true)
+}
+
+#[cfg(test)]
+#[test]
+fn zombie_confirmation_starts_only_scans_with_time_left() {
+    use std::cell::Cell;
+
+    let expired = Cell::new(true);
+    let observations = Cell::new(0);
+    let mut scan = Scan::new();
+    assert!(scan.due());
+    let mut observe = || {
+        observations.set(observations.get() + 1);
+        expired.set(true);
+        Some(true)
+    };
+
+    assert!(!confirm_zombies(&mut scan, || expired.get(), &mut observe));
+    assert_eq!(observations.get(), 0);
+    // The attempt above must not consume the first scheduled scan.
+    expired.set(false);
+    assert!(!confirm_zombies(&mut scan, || expired.get(), &mut observe));
+    assert_eq!(observations.get(), 1);
 }
 
 #[cfg(target_os = "linux")]
