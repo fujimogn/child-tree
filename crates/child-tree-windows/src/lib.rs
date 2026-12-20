@@ -36,7 +36,7 @@ use windows_sys::Win32::{
     },
 };
 
-// `NtGetNextThread` walks the threads of one process. windows-sys 0.61.2
+// `NtGetNextThread` walks the threads of one process. windows-sys 0.101
 // declares it neither under Win32 nor under Wdk, so it is declared here, next
 // to its only caller `adopt_raw` (ADR-0019). `raw-dylib` links ntdll without an
 // import library. Verified on MSVC; the GNU targets need `dlltool` for
