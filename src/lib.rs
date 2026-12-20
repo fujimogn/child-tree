@@ -38,6 +38,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+use wait::{DRAIN_LIMIT, Deadline, Limit, Poll, pause, remaining};
 
 #[cfg(feature = "tokio")]
 pub mod tokio;
@@ -46,19 +47,18 @@ pub mod tokio;
 mod linux_sys;
 #[cfg(target_os = "macos")]
 mod macos_sys;
-mod wait;
-use wait::{DRAIN_LIMIT, Deadline, Limit, Poll, pause, remaining};
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn is_errno(error: &io::Error, errno: rustix::io::Errno) -> bool {
-    error.raw_os_error() == Some(errno.raw_os_error())
-}
 #[cfg(unix)]
 #[path = "unix.rs"]
 mod sys;
 #[cfg(windows)]
 #[path = "windows.rs"]
 mod sys;
+mod wait;
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn is_errno(error: &io::Error, errno: rustix::io::Errno) -> bool {
+    error.raw_os_error() == Some(errno.raw_os_error())
+}
 
 /// The mechanism that holds a tree.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]

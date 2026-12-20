@@ -47,6 +47,7 @@ jobs:
           cat "$RUNNER_TEMP/mono-watch-summary.md" >> "$GITHUB_STEP_SUMMARY"
       - name: Check the older windows-sys release
         if: matrix.os == 'windows-latest'
+        shell: bash
         run: |
           cargo update -p windows-sys@0.101.0 --precise 0.61.2
           cargo check --workspace --locked --all-features --all-targets

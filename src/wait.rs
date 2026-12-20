@@ -1,6 +1,6 @@
 use std::time::{Duration, Instant};
 
-/// The default of [`Options::drain_limit`].
+/// The default of [`crate::Options::drain_limit`].
 pub(crate) const DRAIN_LIMIT: Duration = Duration::from_secs(5);
 
 /// A limit kept in a tree as nanoseconds, in 8 bytes instead of a

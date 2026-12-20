@@ -20,14 +20,16 @@ them with one call. Use the `Command` you already have, from std or Tokio.
 ## Stop a dev server
 
 Run this in a project with an npm `dev` script. Press Enter when you are
-done with the server.
+done with the server. The server runs in a background process group on Unix,
+so give it null stdin to keep terminal reads from suspending it.
 
 ```rust,no_run
-use std::{io, process::Command, time::Duration};
+use std::{io, process::{Command, Stdio}, time::Duration};
 
 fn main() -> io::Result<()> {
     let npm = if cfg!(windows) { "npm.cmd" } else { "npm" };
-    let (mut child, mut tree) = child_tree::spawn(Command::new(npm).args(["run", "dev"]))?;
+    let (mut child, mut tree) =
+        child_tree::spawn(Command::new(npm).args(["run", "dev"]).stdin(Stdio::null()))?;
 
     println!("Press Enter to stop the dev server.");
     io::stdin().read_line(&mut String::new())?;

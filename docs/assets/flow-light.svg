@@ -345,7 +345,7 @@ rect.c-bg-rect { fill: var(--bg); }
           <text x="430" y="131" class="t-muted" font-size="8" text-anchor="middle">child runs</text>
         </g>
 
-        <g id="node-w-kill" data-node-id="w-kill" data-node-label="Kill" tabindex="0" role="button" aria-label="Focus Kill, Job members, Windows › kill / stop" aria-pressed="false" data-node-kind="database" data-node-sublabel="the Job" data-node-context="Windows › kill / stop">
+        <g id="node-w-kill" data-node-id="w-kill" data-node-label="Kill" tabindex="0" role="button" aria-label="Focus Kill, Job members, Windows › kill / stop" aria-pressed="false" data-node-kind="database" data-node-sublabel="Job members" data-node-context="Windows › kill / stop">
           <title>Kill · Job members · Windows › kill / stop</title>
           <rect x="579" y="93" width="92" height="52" rx="6" class="c-mask"/>
           <rect x="579" y="93" width="92" height="52" rx="6" class="c-database" stroke-width="1.5"/>
