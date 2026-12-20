@@ -92,7 +92,7 @@ impl Tree {
         let status = wait_child(child, &mut Deadline::after(limit)).await?;
         if status.is_some() {
             // Settle an emptied group while the leader's exit is fresh.
-            self.inner.inner.state()?;
+            self.inner.observe_members()?;
         }
         Ok(status)
     }
@@ -113,7 +113,7 @@ impl Tree {
         }
         let mut poll = Poll::new();
         loop {
-            let state = self.inner.inner.state()?;
+            let state = self.inner.observe_members()?;
             if state.is_settled() {
                 return Ok(state);
             }
@@ -127,22 +127,9 @@ impl Tree {
     /// See [`crate::Tree::stop`].
     pub async fn stop(&mut self, child: &mut Child, grace: Duration) -> io::Result<Stopped> {
         self.inner.check_leader(child.id())?;
-        let mut stopped = Stopped {
-            forced: false,
-            status: None,
-            observed: self.inner.inner.count(),
-            killed: None,
-        };
-        // As in the std `stop`: a request that fails, on any OS, is skipped.
-        let grace = if self.request_stop().is_ok() {
-            grace
-        } else {
-            Duration::ZERO
-        };
+        let (mut stopped, grace) = self.inner.begin_stop(grace);
         if self.wait_empty(child, grace).await? == TreeState::Running {
-            stopped.forced = true;
-            stopped.killed = self.inner.inner.count();
-            self.kill()?;
+            self.inner.force_stop(&mut stopped)?;
             let drain_limit = self.inner.drain_limit.get();
             if self.wait_empty(child, drain_limit).await? == TreeState::Running {
                 return Err(drain_timeout());
@@ -160,7 +147,7 @@ impl Tree {
         if self.settle(child, deadline).await? == TreeState::Running {
             return Err(drain_timeout());
         }
-        self.inner.inner.finish();
+        self.inner.finish();
         Ok(())
     }
 

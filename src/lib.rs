@@ -466,21 +466,28 @@ impl Tree {
         limit: Duration,
     ) -> io::Result<Option<ExitStatus>> {
         self.check_leader(Some(child.id()))?;
-        let mut deadline = Deadline::after(limit);
-        let mut poll = Poll::new();
+        let status = self.wait_child(child, &mut Deadline::after(limit), &mut Poll::new())?;
+        if status.is_some() {
+            // Settle an already-empty group before its ID can be reused.
+            self.observe_members()?;
+        }
+        Ok(status)
+    }
+
+    fn wait_child(
+        &self,
+        child: &mut Child,
+        deadline: &mut Deadline,
+        poll: &mut Poll,
+    ) -> io::Result<Option<ExitStatus>> {
         loop {
             if let Some(status) = child.try_wait()? {
-                // The leader is reaped now, and its PID, the group's ID, may
-                // be reused once the group empties. Look at the group while
-                // the leader's exit is fresh, so that a group already empty
-                // is settled and never signalled again.
-                self.inner.state()?;
                 return Ok(Some(status));
             }
-            let Some(wait) = pause(&mut poll, deadline.get()) else {
+            let Some(wait) = pause(poll, deadline.get()) else {
                 return Ok(None);
             };
-            self.wait_for_leader(child, deadline.get(), wait)?;
+            self.pause_for_leader(child, deadline.get(), wait)?;
         }
     }
 
@@ -498,14 +505,11 @@ impl Tree {
         let mut poll = Poll::new();
         // Watch the leader first. Once reaped, only the other group members
         // can still keep the tree alive, so poll the group's state.
-        while child.try_wait()?.is_none() {
-            let Some(wait) = pause(&mut poll, deadline.get()) else {
-                return Ok(TreeState::Running);
-            };
-            self.wait_for_leader(child, deadline.get(), wait)?;
+        if self.wait_child(child, &mut deadline, &mut poll)?.is_none() {
+            return Ok(TreeState::Running);
         }
         loop {
-            let state = self.inner.state()?;
+            let state = self.observe_members()?;
             if state.is_settled() {
                 return Ok(state);
             }
@@ -516,7 +520,11 @@ impl Tree {
         }
     }
 
-    fn wait_for_leader(
+    fn observe_members(&mut self) -> io::Result<TreeState> {
+        self.inner.state()
+    }
+
+    fn pause_for_leader(
         &self,
         child: &mut Child,
         deadline: Option<Instant>,
@@ -551,7 +559,19 @@ impl Tree {
     /// for a protocol message without sending `SIGTERM`.
     pub fn stop(&mut self, child: &mut Child, grace: Duration) -> io::Result<Stopped> {
         self.check_leader(Some(child.id()))?;
-        let mut stopped = Stopped {
+        let (mut stopped, grace) = self.begin_stop(grace);
+        if self.wait_empty(child, grace)? == TreeState::Running {
+            self.force_stop(&mut stopped)?;
+            if self.wait_empty(child, self.drain_limit.get())? == TreeState::Running {
+                return Err(drain_timeout());
+            }
+        }
+        stopped.status = child.try_wait()?;
+        Ok(stopped)
+    }
+
+    fn begin_stop(&mut self, grace: Duration) -> (Stopped, Duration) {
+        let stopped = Stopped {
             forced: false,
             status: None,
             observed: self.inner.count(),
@@ -564,16 +584,13 @@ impl Tree {
         } else {
             Duration::ZERO
         };
-        if self.wait_empty(child, grace)? == TreeState::Running {
-            stopped.forced = true;
-            stopped.killed = self.inner.count();
-            self.kill()?;
-            if self.wait_empty(child, self.drain_limit.get())? == TreeState::Running {
-                return Err(drain_timeout());
-            }
-        }
-        stopped.status = child.try_wait()?;
-        Ok(stopped)
+        (stopped, grace)
+    }
+
+    fn force_stop(&mut self, stopped: &mut Stopped) -> io::Result<()> {
+        stopped.forced = true;
+        stopped.killed = self.inner.count();
+        self.kill()
     }
 
     /// Kill what is left of the tree and wait up to [`Options::drain_limit`]
@@ -586,8 +603,12 @@ impl Tree {
         if self.settle(child, deadline)? == TreeState::Running {
             return Err(drain_timeout());
         }
-        self.inner.finish();
+        self.finish();
         Ok(())
+    }
+
+    fn finish(&mut self) {
+        self.inner.finish();
     }
 
     /// Stop holding the tree and leave what is left of it running, as
