@@ -214,16 +214,16 @@ Everything a caller can change is passed in code. This is the full list.
 | `linux::CgroupPolicy::Off` | same | | Linux | Always use the process group. |
 | `linux::CgroupPolicy::Delegated(path)` | same | | Linux | Use a cgroup below your own cgroup; `path` is the delegated cgroup (your own or an ancestor) that carries no mark. A wrong path makes `spawn` fail instead of falling back. |
 | `Options::drain_limit(limit)` | same | 5 s | all | How long `stop` and `close` wait for a killed tree to settle, and how long Linux cgroup `detach` retries a busy group. `Duration::MAX` waits without a limit. |
-
-Tokio's `Tree::detach` is synchronous. On Linux with a cgroup, it can block
-the calling runtime thread while retrying and while rolling back a failed
-detach. Reaching the retry limit returns `TimedOut` in place of the previous
-`ResourceBusy` error.
 | `grace` of `Tree::stop` | each call | none | all | How long to wait after the polite request before killing. A value too long to add to the clock, such as `Duration::MAX`, waits without a limit. |
 | `limit` of `Tree::wait_empty`, `Tree::wait_timeout` | each call | none | all | How long to wait; nothing is killed when it runs out. `Duration::MAX` waits without a limit. |
 | feature `tokio` | `Cargo.toml` | off | all | Adds the `child_tree::tokio` module: `spawn`, `spawn_with` and a `Tree` with the same methods for `tokio::process`. |
 | `linux::enable_subreaper()` | once per process | off | Linux 5.4+ | Orphaned members become your children so the tree can reap them. Process-wide and permanent. |
 | `linux::sweep_stale_cgroups()` | at startup | not run | Linux | Removes cgroups left by an owner that crashed. |
+
+Tokio's `Tree::detach` is synchronous. On Linux with a cgroup, it can block
+the calling runtime thread while retrying and while rolling back a failed
+detach. Reaching the retry limit returns `TimedOut` in place of the previous
+`ResourceBusy` error.
 
 How to choose the cgroup policy: keep `Auto` unless you need a guarantee.
 Use `Delegated(path)` when your program must not run unheld by a cgroup, and
