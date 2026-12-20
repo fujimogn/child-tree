@@ -50,6 +50,8 @@ cargo add child-tree@0.2                  # std
 cargo add child-tree@0.2 --features tokio  # with tokio::process
 ```
 
+Rust 1.88 or later.
+
 Use `child_tree::spawn` for std commands, or `child_tree::tokio::spawn` for Tokio.
 Keep both values it returns.
 

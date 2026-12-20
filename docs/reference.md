@@ -1,7 +1,7 @@
 # child-tree reference
 
-Start with the [README](https://github.com/fujimogn/child-tree/blob/HEAD/README.md) for an example. The crates require Rust
-1.88 or later.
+Start with the [README](https://github.com/fujimogn/child-tree/blob/HEAD/README.md)
+for an example and the minimum Rust version.
 
 ## What each OS guarantees
 
