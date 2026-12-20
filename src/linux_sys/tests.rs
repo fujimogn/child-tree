@@ -28,6 +28,27 @@ fn ledger_keeps_a_member_when_proc_read_temporarily_fails() {
 }
 
 #[test]
+fn ledger_drops_a_member_reaped_during_proc_read() {
+    let mut child = Command::new("cat")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let pid = i32::try_from(child.id()).unwrap();
+    let mut ledger = super::Ledger::default();
+    ledger.record([pid], 0);
+    assert!(!ledger.is_empty());
+
+    ledger.reap_with(|pid_read| {
+        assert_eq!(pid_read, pid);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        Err(super::Errno::NOENT.into())
+    });
+    assert!(ledger.is_empty(), "a reaped member stayed in the ledger");
+}
+
+#[test]
 fn later_cleanup_reaps_an_orphan_after_a_temporary_read_error() {
     use std::{
         os::fd::{AsFd, OwnedFd},
