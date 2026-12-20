@@ -221,7 +221,8 @@ impl Tree {
     pub(crate) fn request_stop(&mut self) -> io::Result<()> {
         #[cfg(target_os = "linux")]
         if let Some(cgroup) = &self.cgroup {
-            cgroup.signal_members(Signal::TERM);
+            let members = cgroup.signal_members(Signal::TERM);
+            return members.and(self.signal(Signal::TERM));
         }
         self.signal(Signal::TERM)
     }

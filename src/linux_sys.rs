@@ -457,18 +457,14 @@ impl Cgroup {
 
     /// Send `signal` to every member through a pidfd, after checking that the
     /// pidfd's process is still in this cgroup or below it.
-    pub(crate) fn signal_members(&self, signal: Signal) {
-        for pid in self.members() {
-            let Some(pid) = Pid::from_raw(pid) else {
-                continue;
-            };
-            let Ok(pidfd) = pidfd_open(pid, PidfdFlags::empty()) else {
-                continue;
-            };
+    pub(crate) fn signal_members(&self, signal: Signal) -> io::Result<()> {
+        signal_all(self.members(), |pid| {
+            let pidfd = pidfd_open(pid, PidfdFlags::empty())?;
             if self.holds(pid) {
-                let _ = pidfd_send_signal(&pidfd, signal);
+                pidfd_send_signal(&pidfd, signal)?;
             }
-        }
+            Ok(())
+        })
     }
 
     fn holds(&self, pid: Pid) -> bool {
@@ -560,6 +556,22 @@ impl Cgroup {
             "the tree's cgroup did not empty while its members were moved out",
         ))
     }
+}
+
+fn signal_all(
+    members: impl IntoIterator<Item = i32>,
+    mut signal: impl FnMut(Pid) -> io::Result<()>,
+) -> io::Result<()> {
+    let mut result = Ok(());
+    for pid in members.into_iter().filter_map(Pid::from_raw) {
+        if let Err(error) = signal(pid)
+            && error.raw_os_error() != Some(Errno::SRCH.raw_os_error())
+            && result.is_ok()
+        {
+            result = Err(error);
+        }
+    }
+    result
 }
 
 /// Whether the process behind `pidfd` has not exited: a pidfd becomes
@@ -888,6 +900,26 @@ mod tests {
         let cache = super::StartCache::new();
         assert_eq!(start_for(&cache, i32::MAX), None);
         assert_eq!(cache.pid.load(std::sync::atomic::Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn signaling_attempts_all_members_and_reports_the_first_unexpected_error() {
+        let mut signaled = Vec::new();
+        let result = super::signal_all([1, 2, 3, 4], |pid| {
+            let pid = pid.as_raw_nonzero().get();
+            signaled.push(pid);
+            match pid {
+                1 => Err(super::Errno::SRCH.into()),
+                2 => Err(super::Errno::PERM.into()),
+                3 => Err(super::Errno::IO.into()),
+                _ => Ok(()),
+            }
+        });
+        assert_eq!(signaled, [1, 2, 3, 4]);
+        assert_eq!(
+            result.unwrap_err().raw_os_error(),
+            Some(super::Errno::PERM.raw_os_error())
+        );
     }
 
     /// A process forked without exec after its parent spawned a tree reads
