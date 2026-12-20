@@ -58,7 +58,7 @@ fn adopting_reads_only_the_cgroups_processes() {
         std::env::var_os("CHILD_TREE_TEST_CGROUP").is_some(),
         "set CHILD_TREE_TEST_CGROUP=1 and run inside a delegated cgroup"
     );
-    let Ok(Ok(cgroup)) = decide(&CgroupPolicy::Auto) else {
+    let Ok(super::Placement::Cgroup(cgroup)) = decide(&CgroupPolicy::Auto) else {
         panic!("no delegated cgroup");
     };
     let mut child = Command::new("sleep").arg("5").spawn().unwrap();

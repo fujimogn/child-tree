@@ -20,7 +20,7 @@ use std::{
 use rustix::process::{Pid, Signal, kill_process_group, test_kill_process_group};
 
 #[cfg(target_os = "linux")]
-use crate::linux_sys::{self, Cgroup, Ledger, Pending};
+use crate::linux_sys::{self, Cgroup, Ledger, Pending, Placement};
 use crate::wait::Scan;
 use crate::{Backend, Containment, Escapes, Options, TreeState};
 use crate::{FallbackReason, is_errno};
@@ -81,7 +81,7 @@ pub(crate) fn spawn_tokio(
 /// early, is removed when the `Hold` drops.
 struct Hold {
     #[cfg(target_os = "linux")]
-    decision: Option<Result<Cgroup, FallbackReason>>,
+    decision: Option<Placement>,
     #[cfg(target_os = "linux")]
     strict: bool,
 }
@@ -92,18 +92,18 @@ impl Hold {
         linux_sys::drain_pending();
         Ok(Self {
             decision: Some(linux_sys::decide(&options.cgroup)?),
-            strict: matches!(options.cgroup, crate::linux::CgroupPolicy::Delegated(_)),
+            strict: options.cgroup.is_strict(),
         })
     }
 
     /// Take the cgroup decision out; the emptied hold then drops without
     /// removing anything.
     #[cfg(target_os = "linux")]
-    fn into_decision(mut self) -> (Result<Cgroup, FallbackReason>, bool) {
+    fn into_decision(mut self) -> (Placement, bool) {
         let decision = self
             .decision
             .take()
-            .unwrap_or(Err(FallbackReason::Disabled));
+            .unwrap_or(Placement::Fallback(FallbackReason::Disabled));
         (decision, self.strict)
     }
 
@@ -123,7 +123,7 @@ impl Hold {
         {
             let (decision, strict) = self.into_decision();
             let (cgroup, fallback) = match decision {
-                Ok(cgroup) => match cgroup.add(leader) {
+                Placement::Cgroup(cgroup) => match cgroup.add(leader) {
                     Ok(()) => (Some(cgroup), None),
                     Err(error) => {
                         let _ = cgroup.remove();
@@ -137,7 +137,7 @@ impl Hold {
                         (None, Some(FallbackReason::AddFailed(error.kind())))
                     }
                 },
-                Err(reason) => (None, Some(reason)),
+                Placement::Fallback(reason) => (None, Some(reason)),
             };
             Ok(Tree {
                 leader,
@@ -164,7 +164,7 @@ impl Hold {
 #[cfg(target_os = "linux")]
 impl Drop for Hold {
     fn drop(&mut self) {
-        if let Some(Ok(cgroup)) = self.decision.take() {
+        if let Some(Placement::Cgroup(cgroup)) = self.decision.take() {
             let _ = cgroup.remove();
         }
     }
@@ -537,7 +537,9 @@ mod tests {
 
     fn hold_with_missing_cgroup(strict: bool) -> Hold {
         Hold {
-            decision: Some(Ok(Cgroup::at("/nonexistent/child-tree-test".into()))),
+            decision: Some(Placement::Cgroup(Cgroup::at(
+                "/nonexistent/child-tree-test".into(),
+            ))),
             strict,
         }
     }

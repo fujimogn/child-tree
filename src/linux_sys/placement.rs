@@ -82,64 +82,81 @@ fn delegated(directory: &Path) -> bool {
     )
 }
 
-/// Decide where a new tree's cgroup goes. `Ok(Err(reason))` falls back to the
-/// process group; `Err` refuses an explicit delegation that is wrong.
-pub(crate) fn decide(policy: &CgroupPolicy) -> io::Result<Result<Cgroup, FallbackReason>> {
+pub(crate) enum Placement {
+    Cgroup(Cgroup),
+    Fallback(FallbackReason),
+}
+
+impl CgroupPolicy {
+    pub(crate) fn is_strict(&self) -> bool {
+        matches!(self, Self::Delegated(_))
+    }
+}
+
+/// Pick the Linux backend before spawning the child.
+pub(crate) fn decide(policy: &CgroupPolicy) -> io::Result<Placement> {
     if matches!(policy, CgroupPolicy::Off) {
-        return Ok(Err(FallbackReason::Disabled));
+        return Ok(Placement::Fallback(FallbackReason::Disabled));
     }
     let own = match own() {
         Ok(own) => own,
         Err(reason) => {
-            return match policy {
-                CgroupPolicy::Delegated(_) => Err(io::Error::new(
+            return fail(policy, reason, || {
+                io::Error::new(
                     io::ErrorKind::InvalidInput,
                     "no cgroup v2 hierarchy for the declared delegation",
-                )),
-                _ => Ok(Err(reason)),
-            };
+                )
+            });
         }
     };
-    match policy {
-        CgroupPolicy::Delegated(declared) => {
-            if !declared.is_absolute()
-                || !declared.starts_with(&own.mount)
-                || !own.path.starts_with(declared)
-                || !declared.join(KILL_FILE).exists()
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "the declared cgroup is not this process's cgroup or an ancestor with cgroup.kill",
-                ));
-            }
-            for path in [declared.as_path(), &declared.join(PROCS_FILE)] {
-                rustix::fs::access(path, rustix::fs::Access::WRITE_OK).map_err(|_| {
-                    io::Error::new(
-                        io::ErrorKind::PermissionDenied,
-                        "the declared cgroup is not writable",
-                    )
-                })?;
-            }
-        }
-        _ => {
-            if !auto_delegated(own) {
-                return Ok(Err(FallbackReason::NotDelegated));
-            }
-        }
+    if let CgroupPolicy::Delegated(declared) = policy {
+        check_delegation(own, declared)?;
+    } else if !auto_delegated(own) {
+        return Ok(Placement::Fallback(FallbackReason::NotDelegated));
     }
-    let identity = Namespaces::current().and_then(|namespaces| {
-        let start = self_start()?;
-        Ok((namespaces, start))
-    });
-    let (namespaces, start) = match identity {
-        Ok(identity) => identity,
-        Err(error) => {
-            return match policy {
-                CgroupPolicy::Delegated(_) => Err(error),
-                _ => Ok(Err(FallbackReason::CreateFailed(error.kind()))),
-            };
-        }
-    };
+    match create_cgroup(own) {
+        Ok(placement) => Ok(placement),
+        Err(error) => fail(policy, FallbackReason::CreateFailed(error.kind()), || error),
+    }
+}
+
+fn fail(
+    policy: &CgroupPolicy,
+    fallback: FallbackReason,
+    error: impl FnOnce() -> io::Error,
+) -> io::Result<Placement> {
+    if policy.is_strict() {
+        Err(error())
+    } else {
+        Ok(Placement::Fallback(fallback))
+    }
+}
+
+fn check_delegation(own: &Own, declared: &Path) -> io::Result<()> {
+    if !declared.is_absolute()
+        || !declared.starts_with(&own.mount)
+        || !own.path.starts_with(declared)
+        || !declared.join(KILL_FILE).exists()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the declared cgroup is not this process's cgroup or an ancestor with cgroup.kill",
+        ));
+    }
+    for path in [declared, &declared.join(PROCS_FILE)] {
+        rustix::fs::access(path, rustix::fs::Access::WRITE_OK).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "the declared cgroup is not writable",
+            )
+        })?;
+    }
+    Ok(())
+}
+
+fn create_cgroup(own: &Own) -> io::Result<Placement> {
+    let namespaces = Namespaces::current()?;
+    let start = self_start()?;
     let leaf = CgroupOwner::name(
         getpid(),
         start,
@@ -147,16 +164,12 @@ pub(crate) fn decide(policy: &CgroupPolicy) -> io::Result<Result<Cgroup, Fallbac
         namespaces,
     );
     let path = own.path.join(&leaf);
-    if let Err(error) = fs::create_dir(&path) {
-        return match policy {
-            CgroupPolicy::Delegated(_) => Err(error),
-            _ => Ok(Err(FallbackReason::CreateFailed(error.kind()))),
-        };
-    }
+    fs::create_dir(&path)?;
     if !path.join(KILL_FILE).exists() {
         let _ = fs::remove_dir(&path);
-        return Ok(Err(FallbackReason::NoCgroupKill));
+        // Preserve fallback here even for an explicit delegation.
+        return Ok(Placement::Fallback(FallbackReason::NoCgroupKill));
     }
     let name = format!("{}/{leaf}", own.name.trim_end_matches('/'));
-    Ok(Ok(Cgroup { path, name }))
+    Ok(Placement::Cgroup(Cgroup { path, name }))
 }
