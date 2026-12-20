@@ -1,39 +1,26 @@
 # child-tree-windows
 
-[![crates.io](https://img.shields.io/crates/v/child-tree-windows)](https://crates.io/crates/child-tree-windows)
+[![Crates.io](https://img.shields.io/crates/v/child-tree-windows)](https://crates.io/crates/child-tree-windows)
 [![docs.rs](https://docs.rs/child-tree-windows/badge.svg)](https://docs.rs/child-tree-windows)
 
-A safe wrapper over a Windows Job Object that holds a child process and its
-descendants. It is the Windows backend of
-[child-tree](https://github.com/fujimogn/child-tree) and can be used on its
-own.
+Hold a Windows child process and its descendants in a Job Object. Use
+[child-tree](https://crates.io/crates/child-tree) if you want the same API on
+Linux and macOS.
 
-- `Job::new_kill_on_close` creates a job that terminates every process in it
-  when its handle closes, including when the owner dies.
-- Spawn the child with `SPAWN_FLAGS` (suspended), then `Job::adopt` puts it in
-  the job and resumes it, so no descendant can start outside the job.
-- `Job::adopt_handle` accepts a borrowed process handle and returns a
-  duplicate that keeps the process ID from being reused.
-- `Job::set_kill_on_close(false)` lets the processes outlive the job's
-  handle, so that dropping the job leaves them running.
-- `Job::terminate`, `Job::counts` and `Job::contains` stop and inspect the
-  job; with the `tokio` feature, `adopt_tokio_child` and
-  `contains_tokio_child` take a `tokio::process::Child`.
-- `wait_exit` waits with a limit for a process to exit, without reaping it.
-- `send_ctrl_break` sends Ctrl+Break to a console process group.
+Create a Job with `Job::new_kill_on_close`. Start the child with `SPAWN_FLAGS`
+and pass it to `Job::adopt`. This puts the child in the Job before it resumes.
+Its members stop when the Job handle closes,
+including if its owner crashes.
 
-```rust
-use std::{os::windows::process::CommandExt, process::Command};
-use child_tree_windows::{Job, SPAWN_FLAGS};
+| API | When to use it |
+| --- | --- |
+| `Job::adopt_handle` | Adopt through a borrowed process handle and keep an owned duplicate. |
+| `Job::adopt_tokio_child` | Adopt a Tokio child with the `tokio` feature enabled. |
+| `Job::counts`, `Job::contains` | Inspect the Job. |
+| `Job::terminate` | Stop all members immediately. |
+| `Job::set_kill_on_close(false)` | Let the members keep running when the Job closes. |
 
-let job = Job::new_kill_on_close()?;
-let mut child = Command::new("worker").creation_flags(SPAWN_FLAGS).spawn()?;
-job.adopt(&child)?; // in the job, then resumed
-job.terminate(1)?; // the child and every descendant
-child.wait()?;
-```
+See the [API reference](https://docs.rs/child-tree-windows) for handle and
+startup requirements. The crate provides its API on Windows.
 
-The crate builds to nothing on other OSes. `unsafe` is limited to the system
-calls behind these functions.
-
-Rust 1.88 or later. Licensed under either of MIT or Apache-2.0, at your option.
+Licensed under MIT or Apache-2.0, at your option.

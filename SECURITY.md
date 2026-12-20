@@ -32,7 +32,7 @@ processes outside the tree it holds.
   group has been seen empty, or holding only zombies (`TreeState::Unreaped`):
   once the zombies are reaped, the group's ID may be reused, so a settled
   tree never signals again. A group ID reused between two checks is a known
-  limit; see [Process groups and reused PIDs](README.md#what-each-os-guarantees) in the README.
+  limit; see [Process groups and reused PIDs](https://github.com/fujimogn/child-tree/blob/main/docs/reference.md#process-groups-and-reused-pids).
 
 A way to make child-tree signal, kill or adopt a process outside its tree, or
 to make a held process escape without `escapes` saying so, is in scope for a
