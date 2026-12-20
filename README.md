@@ -99,8 +99,8 @@ fn main() -> std::io::Result<()> {
 
 On Linux with a cgroup, `spawn` looks only at the processes in your cgroup and
 the tree's. With 4,555 processes on the machine, 200 spawns and closes ran
-99.6% fewer instructions than in 0.1.0, and the cost no longer grows with the
-number of processes ([0.1.1 release notes](https://github.com/fujimogn/child-tree/blob/v0.2.0/docs/release/v0-1-1.md#performance)).
+99.6% fewer instructions than in 0.1.0 ([0.1.1 release notes](https://github.com/fujimogn/child-tree/blob/v0.2.0/docs/release/v0-1-1.md#performance)).
+When subreaping is enabled, cleanup can still scan all of `/proc` for orphans.
 
 <a id="quick-start"></a>
 
@@ -134,7 +134,7 @@ code that needs a guarantee can check it instead of assuming it.
 | Owner process crashes | descendants stop | descendants remain until `linux::sweep_stale_cgroups` | descendants remain |
 | Polite stop (`request_stop`, first step of `stop`) | none by default: ask the child first (close stdin, send a message); Ctrl+Break to the child's console group with `Options::windows_ctrl_break(true)` | `SIGTERM` to every member and to the group | `SIGTERM` to the group |
 | After `detach` | the processes stay in the Job, which no longer kills them on close | the members move back to your cgroup and the tree's cgroup is removed; if that fails, `detach` returns the tree, and the members already moved are put back as far as the kernel allows | nothing is sent |
-| `TreeState::Unreaped` (only zombies left, reaped by a parent outside the tree) | never: a Job does not count exited processes | for a group member outside the cgroup | yes |
+| `TreeState::Unreaped` (only zombies remain in the process group) | never: a Job does not count exited processes | possible after the cgroup has no live members, if the process group still has zombies | yes |
 | `Stopped::observed` and `killed` | counted | counted (cgroup members) | counted |
 | `Containment::escapes` | `All` | `AllExceptSpawnRace` | `NotStopped` |
 
@@ -213,7 +213,12 @@ Everything a caller can change is passed in code. This is the full list.
 | `Options::cgroup(linux::CgroupPolicy::Auto)` | same | yes | Linux (ignored elsewhere) | Use a cgroup when your cgroup or an ancestor is marked delegated, else the process group. |
 | `linux::CgroupPolicy::Off` | same | | Linux | Always use the process group. |
 | `linux::CgroupPolicy::Delegated(path)` | same | | Linux | Use a cgroup below your own cgroup; `path` is the delegated cgroup (your own or an ancestor) that carries no mark. A wrong path makes `spawn` fail instead of falling back. |
-| `Options::drain_limit(limit)` | same | 5 s | all | How long `stop` and `close` wait for a killed tree to settle before returning a timeout error. `Duration::MAX` waits without a limit. |
+| `Options::drain_limit(limit)` | same | 5 s | all | How long `stop` and `close` wait for a killed tree to settle, and how long Linux cgroup `detach` retries a busy group. `Duration::MAX` waits without a limit. |
+
+Tokio's `Tree::detach` is synchronous. On Linux with a cgroup, it can block
+the calling runtime thread while retrying and while rolling back a failed
+detach. Reaching the retry limit returns `TimedOut` in place of the previous
+`ResourceBusy` error.
 | `grace` of `Tree::stop` | each call | none | all | How long to wait after the polite request before killing. A value too long to add to the clock, such as `Duration::MAX`, waits without a limit. |
 | `limit` of `Tree::wait_empty`, `Tree::wait_timeout` | each call | none | all | How long to wait; nothing is killed when it runs out. `Duration::MAX` waits without a limit. |
 | feature `tokio` | `Cargo.toml` | off | all | Adds the `child_tree::tokio` module: `spawn`, `spawn_with` and a `Tree` with the same methods for `tokio::process`. |
@@ -253,7 +258,7 @@ Fixed values, which cannot be changed:
   and 8th look at the tree and then on every 16th.
 - After moving the child into a cgroup, stray group members are moved in up
   to 8 rounds.
-- Tree cgroups are named `child-tree-<pid>-<start>-<n>`.
+- Tree cgroups are named `child-tree-<pid>-<start>-<n>-<pidns>-<timens>`.
 
 If you need one of these to change, please open an issue.
 
@@ -276,8 +281,8 @@ the runs differ, both are shown.
   `spawn` fell from 21.6 ms to 1.64 ms, measured phase by phase in
 [the Windows spawn measurements](https://github.com/fujimogn/child-tree/blob/v0.2.0/docs/measurements/windows-spawn.md).
 - On Linux with a cgroup, `spawn` looks for early forks only among the
-  processes in your cgroup and the tree's, so its cost no longer grows with
-  the number of processes on the machine. Up to 0.1.0 it scanned all of
+  processes in your cgroup and the tree's. Subreaper cleanup can still scan
+  all of `/proc`. Up to 0.1.0 the early-fork scan read all of
   `/proc`, which took 24 ms at 4,530 processes. With 4,555 processes, one
   spawn and close in 0.1.1 ran 99.6% fewer instructions than in 0.1.0
   (instruction counts with `perf stat`, not the wall times above):

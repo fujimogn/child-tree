@@ -8,7 +8,7 @@ three crates are released together with the same version.
 
 ## [Unreleased]
 
-## [0.2.1]
+## [0.2.1] - 2026-12-20
 
 ### Added
 
@@ -32,7 +32,11 @@ three crates are released together with the same version.
   stopping any remaining members. Groups created by older releases are
   removed only when empty.
 - Linux detach retries a busy cgroup up to the drain limit and reports
-  members it could not restore after a failed detach.
+  members it could not restore after a failed detach. Exhausting retries
+  returns `TimedOut` in place of `ResourceBusy`. Tokio detach is synchronous
+  and can block the calling runtime thread during retries and rollback.
+- Tokio child waits use real deadlines even when the runtime clock is paused,
+  and recheck for exit if the notification is missed.
 - Reusing a Windows command after spawning a tree clears the flags that
   child-tree applied, so a later spawn does not start suspended.
 - Linux waits keep groups running when a process has live threads or a
@@ -40,8 +44,11 @@ three crates are released together with the same version.
   retried and never produces a cgroup name with a missing start time.
 - cgroup stop attempts each signal and reports genuine failures. A successful
   cgroup kill still proceeds to the drain check if its group denies signaling.
-- Windows checks for Ctrl+Break now wait for a readiness signal from the
-  grandchild (#18), and a successful request uses one fewer Job query (#17).
+- A successful Windows Ctrl+Break request uses one fewer Job query (#17).
+
+### Tests
+
+- Windows Ctrl+Break tests wait for a readiness signal from the grandchild (#18).
 
 ## [0.2.0] - 2026-12-19
 

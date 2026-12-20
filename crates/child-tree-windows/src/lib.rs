@@ -246,12 +246,12 @@ impl Job {
     }
 
     /// `process` must be a process handle that stays open for the whole call:
-    /// the public entries pass a handle borrowed from a live child. With
-    /// `hold`, a duplicate of it is returned.
+    /// the public entries pass a borrow of a process handle. With `hold`, a
+    /// duplicate of it is returned.
     #[allow(unsafe_code)]
     fn adopt_raw(&self, process: RawHandle, hold: bool) -> Result<Option<OwnedHandle>, AdoptError> {
-        // SAFETY: the callers borrow `process` from a child that cannot be
-        // reaped during the call, so it is a live process handle throughout.
+        // SAFETY: each caller's process handle borrow lasts through this call,
+        // so Windows cannot free or reuse the handle even if the process exits.
         // Each thread handle `NtGetNextThread` returns on success is owned
         // exactly once, and the cursor stays open until the next call returns.
         unsafe {

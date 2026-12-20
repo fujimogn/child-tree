@@ -164,6 +164,10 @@ impl Tree {
     }
 
     /// See [`crate::Tree::detach`].
+    ///
+    /// This is synchronous. On Linux with a cgroup, retries can block the
+    /// calling thread up to the drain limit. Rollback after a failure takes
+    /// additional time. Reaching the retry limit returns `TimedOut`.
     pub fn detach(self) -> Result<(), DetachError<Self>> {
         self.inner
             .detach()

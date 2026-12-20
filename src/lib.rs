@@ -212,15 +212,13 @@ pub enum TreeState {
     /// The leader or another member is alive, or the leader has exited but
     /// has not been reaped yet.
     Running,
-    /// The leader has been reaped and no member is alive, but a member has
-    /// exited and waits to be reaped by its parent, which is not this
-    /// process. Nothing is left to stop; once this is reported the tree
-    /// sends no more signals and keeps reporting `Unreaped`, since the
-    /// group's ID may be reused after the zombies are reaped. Never on
+    /// The leader has been reaped and no member is alive, but the process
+    /// group still contains zombies. Nothing is left to stop; once this is
+    /// reported the tree sends no more signals and keeps reporting
+    /// `Unreaped`, since the group's ID may be reused after reaping. Never on
     /// Windows, where a Job Object does not count exited processes. On Unix
-    /// it comes from the process group: with a cgroup, which does not count
-    /// zombies either, a member of the group left outside the cgroup can
-    /// still be one.
+    /// it comes from the process group. A Linux cgroup can have no live
+    /// members while the associated process group still has zombies.
     Unreaped,
     /// The leader has been reaped and nothing of the tree is left.
     Empty,
@@ -641,9 +639,10 @@ impl Tree {
     /// processes; the members already moved are put back as far as the
     /// kernel allows, and one that cannot be is left in this process's
     /// cgroup. The move on Linux uses [`Options::drain_limit`] as its retry
-    /// deadline and the error reports any member that could not be moved
-    /// back. With a process group nothing is sent. The caller still owns
-    /// `Child`: wait for it, or drop it, as usual.
+    /// deadline. Exhausting the retry time returns `TimedOut`; the error
+    /// reports any member that could not be moved back. With a process group
+    /// nothing is sent. The caller still owns `Child`: wait for it, or drop
+    /// it, as usual.
     pub fn detach(mut self) -> Result<(), DetachError> {
         match self.inner.detach(self.drain_limit.get()) {
             Ok(()) => Ok(()),
