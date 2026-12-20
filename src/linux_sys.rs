@@ -6,7 +6,7 @@ use std::{
     ffi::OsStr,
     fs, io,
     os::fd::AsFd,
-    os::unix::ffi::OsStrExt,
+    os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::{Path, PathBuf},
     sync::{
         Mutex, OnceLock, PoisonError,
@@ -17,8 +17,8 @@ use std::{
 use rustix::{
     io::Errno,
     process::{
-        Pid, PidfdFlags, Signal, WaitId, WaitIdOptions, getpid, pidfd_open, pidfd_send_signal,
-        waitid,
+        Pid, PidfdFlags, Signal, WaitId, WaitIdOptions, geteuid, getpid, pidfd_open,
+        pidfd_send_signal, test_kill_process, waitid,
     },
 };
 
@@ -34,6 +34,25 @@ const PREFIX: &str = "child-tree-";
 /// The prefix used while the crate was published as proctree (0.1.0), so that
 /// `sweep_stale_cgroups` still removes cgroups left by an owner on that version.
 const LEGACY_PREFIX: &str = "proctree-";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Namespaces {
+    pid: u64,
+    time: u64,
+}
+
+impl Namespaces {
+    fn current() -> io::Result<Self> {
+        let pid = fs::metadata("/proc/self/ns/pid")?.ino();
+        // Linux presents proc start times in the reader's time namespace.
+        let time = match fs::metadata("/proc/self/ns/time") {
+            Ok(metadata) => metadata.ino(),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => 0,
+            Err(error) => return Err(error),
+        };
+        Ok(Self { pid, time })
+    }
+}
 
 /// The fields of `/proc/<pid>/stat` that child-tree reads.
 #[derive(Clone, Copy, Debug)]
@@ -251,9 +270,18 @@ fn delegated(directory: &Path) -> bool {
 }
 
 /// This process's start time, part of every cgroup name it creates.
-fn self_start() -> Option<u64> {
+fn self_start(namespaces: Namespaces) -> Option<u64> {
     static START: StartCache = StartCache::new();
-    start_for(&START, getpid().as_raw_nonzero().get())
+    start_for(
+        &START,
+        getpid().as_raw_nonzero().get(),
+        namespaces.pid,
+        || {
+            let mut text = Vec::new();
+            read_small("/proc/self/stat", &mut text).ok()?;
+            Some(parse_stat(&text)?.start)
+        },
+    )
 }
 
 /// A remembered start time and the PID it belongs to, without a lock: a
@@ -262,6 +290,7 @@ fn self_start() -> Option<u64> {
 struct StartCache {
     /// The PID, 0 while nothing is remembered. Written after `start`.
     pid: AtomicU64,
+    namespace: AtomicU64,
     start: AtomicU64,
 }
 
@@ -269,6 +298,7 @@ impl StartCache {
     const fn new() -> Self {
         Self {
             pid: AtomicU64::new(0),
+            namespace: AtomicU64::new(0),
             start: AtomicU64::new(0),
         }
     }
@@ -278,13 +308,21 @@ impl StartCache {
 /// exec inherits the cache; its PID differs, so it reads its own. Threads
 /// that race all read and store the same value for the same PID, so reading
 /// again any number of times gives the same result.
-fn start_for(cache: &StartCache, pid: i32) -> Option<u64> {
+fn start_for(
+    cache: &StartCache,
+    pid: i32,
+    namespace: u64,
+    read_start: impl FnOnce() -> Option<u64>,
+) -> Option<u64> {
     let key = u64::from(pid.unsigned_abs());
-    if cache.pid.load(Ordering::Acquire) == key {
+    if cache.pid.load(Ordering::Acquire) == key
+        && cache.namespace.load(Ordering::Relaxed) == namespace
+    {
         return Some(cache.start.load(Ordering::Relaxed));
     }
-    let start = stat(pid)?.start;
+    let start = read_start()?;
     cache.start.store(start, Ordering::Release);
+    cache.namespace.store(namespace, Ordering::Relaxed);
     cache.pid.store(key, Ordering::Release);
     Some(start)
 }
@@ -334,17 +372,26 @@ pub(crate) fn decide(policy: &CgroupPolicy) -> io::Result<Result<Cgroup, Fallbac
             }
         }
     }
-    let Some(start) = self_start() else {
-        let error = io::Error::other("cannot read this process's start time");
-        return match policy {
-            CgroupPolicy::Delegated(_) => Err(error),
-            _ => Ok(Err(FallbackReason::CreateFailed(error.kind()))),
-        };
+    let identity = Namespaces::current().and_then(|namespaces| {
+        let start = self_start(namespaces)
+            .ok_or_else(|| io::Error::other("cannot read this process's start time"))?;
+        Ok((namespaces, start))
+    });
+    let (namespaces, start) = match identity {
+        Ok(identity) => identity,
+        Err(error) => {
+            return match policy {
+                CgroupPolicy::Delegated(_) => Err(error),
+                _ => Ok(Err(FallbackReason::CreateFailed(error.kind()))),
+            };
+        }
     };
     let leaf = format!(
-        "{PREFIX}{}-{start}-{}",
+        "{PREFIX}{}-{start}-{}-{}-{}",
         getpid().as_raw_nonzero(),
-        SEQUENCE.fetch_add(1, Ordering::Relaxed)
+        SEQUENCE.fetch_add(1, Ordering::Relaxed),
+        namespaces.pid,
+        namespaces.time,
     );
     let path = own.path.join(&leaf);
     if let Err(error) = fs::create_dir(&path) {
@@ -870,24 +917,37 @@ pub(crate) fn sweep_stale_cgroups() -> io::Result<usize> {
     let Ok(own) = own() else {
         return Ok(0);
     };
-    let Some(start) = self_start() else {
+    let Ok(namespaces) = Namespaces::current() else {
         return Ok(0);
     };
-    let me = (getpid().as_raw_nonzero().get(), start);
+    if !proc_in_current_pid_namespace() {
+        return Ok(0);
+    }
     let mut stale = 0;
     for entry in fs::read_dir(&own.path)?.flatten() {
-        let Some((pid, start)) = parse_name(&entry.file_name()) else {
+        let Some(owner) = parse_name(&entry.file_name()) else {
             continue;
         };
-        if (pid, start) == me {
+        if !entry
+            .metadata()
+            .is_ok_and(|info| info.is_dir() && info.uid() == geteuid().as_raw())
+        {
             continue;
         }
-        if stat(pid).is_some_and(|stat| stat.start == start) {
+        if owner.namespaces.is_some_and(|ids| ids != namespaces) || !owner.has_exited() {
             continue;
         }
-        stale += 1;
         let path = entry.path();
-        let _ = fs::write(path.join("cgroup.kill"), "1");
+        if owner.namespaces.is_some() {
+            stale += 1;
+            let _ = fs::write(path.join("cgroup.kill"), "1");
+        } else if populated(&path).unwrap_or(true) {
+            // Old names cannot prove which namespace owns their PIDs.
+            // rmdir below can reclaim only empty groups.
+            continue;
+        } else {
+            stale += 1;
+        }
         if !populated(&path).unwrap_or(true) {
             let _ = remove(&path);
         }
@@ -895,17 +955,74 @@ pub(crate) fn sweep_stale_cgroups() -> io::Result<usize> {
     Ok(stale)
 }
 
-/// `child-tree-<pid>-<start>-<sequence>`.
-fn parse_name(name: &OsStr) -> Option<(i32, u64)> {
+fn proc_in_current_pid_namespace() -> bool {
+    let me = getpid().as_raw_nonzero().get();
+    if !fs::read_link("/proc/self")
+        .is_ok_and(|path| path.to_str().and_then(|pid| pid.parse().ok()) == Some(me))
+    {
+        return false;
+    }
+    // When procfs is mounted in an ancestor namespace, NSpid contains
+    // multiple IDs even if the two numeric PIDs happen to be equal.
+    fs::read_to_string("/proc/self/status").is_ok_and(|status| {
+        status
+            .lines()
+            .find_map(|line| line.strip_prefix("NSpid:"))
+            .is_some_and(|ids| {
+                let mut ids = ids.split_whitespace();
+                ids.next().and_then(|pid| pid.parse().ok()) == Some(me) && ids.next().is_none()
+            })
+    })
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct CgroupOwner {
+    pid: Pid,
+    start: u64,
+    namespaces: Option<Namespaces>,
+}
+
+impl CgroupOwner {
+    fn has_exited(&self) -> bool {
+        match test_kill_process(self.pid) {
+            Err(Errno::SRCH) => true,
+            Ok(()) | Err(Errno::PERM) => {
+                stat(self.pid.as_raw_nonzero().get()).is_some_and(|stat| stat.start != self.start)
+            }
+            Err(_) => false,
+        }
+    }
+}
+
+/// `child-tree-<pid>-<start>-<sequence>-<pidns>-<timens>`, or the older
+/// three-number form. Older versions reject names with the namespace suffix.
+fn parse_name(name: &OsStr) -> Option<CgroupOwner> {
     let name = std::str::from_utf8(name.as_bytes()).ok()?;
     let rest = name
         .strip_prefix(PREFIX)
         .or_else(|| name.strip_prefix(LEGACY_PREFIX))?;
     let mut parts = rest.split('-');
-    let pid = parts.next()?.parse().ok()?;
+    let pid = parts
+        .next()?
+        .parse()
+        .ok()
+        .filter(|&pid| pid > 0)
+        .and_then(Pid::from_raw)?;
     let start = parts.next()?.parse().ok()?;
     parts.next()?.parse::<u64>().ok()?;
-    parts.next().is_none().then_some((pid, start))
+    let namespaces = match parts.next() {
+        None => None,
+        Some(pid) if name.starts_with(PREFIX) => Some(Namespaces {
+            pid: pid.parse().ok()?,
+            time: parts.next()?.parse().ok()?,
+        }),
+        Some(_) => return None,
+    };
+    parts.next().is_none().then_some(CgroupOwner {
+        pid,
+        start,
+        namespaces,
+    })
 }
 
 #[cfg(test)]
@@ -926,7 +1043,7 @@ mod tests {
     #[test]
     fn a_failed_start_read_is_not_cached() {
         let cache = super::StartCache::new();
-        assert_eq!(start_for(&cache, i32::MAX), None);
+        assert_eq!(start_for(&cache, i32::MAX, 1, || None), None);
         assert_eq!(cache.pid.load(std::sync::atomic::Ordering::Relaxed), 0);
     }
 
@@ -969,7 +1086,7 @@ mod tests {
         let mut other = Command::new("sleep").arg("5").spawn().unwrap();
         let pid = i32::try_from(other.id()).unwrap();
         let expected = stat(pid).unwrap().start;
-        let read = start_for(&cache, pid);
+        let read = start_for(&cache, pid, 0, || stat(pid).map(|stat| stat.start));
         other.kill().unwrap();
         other.wait().unwrap();
         assert_eq!(read, Some(expected));
@@ -1006,14 +1123,32 @@ mod tests {
 
     #[test]
     fn stale_cgroup_names_of_both_prefixes_are_recognised() {
-        assert_eq!(
-            parse_name(OsStr::new("child-tree-12-345-0")),
-            Some((12, 345))
-        );
+        let expected = Some(super::CgroupOwner {
+            pid: super::Pid::from_raw(12).unwrap(),
+            start: 345,
+            namespaces: None,
+        });
+        assert_eq!(parse_name(OsStr::new("child-tree-12-345-0")), expected);
         // Left by an owner on 0.1.0, published as proctree.
-        assert_eq!(parse_name(OsStr::new("proctree-12-345-7")), Some((12, 345)));
+        assert_eq!(parse_name(OsStr::new("proctree-12-345-7")), expected);
         assert_eq!(parse_name(OsStr::new("other-12-345-0")), None);
         assert_eq!(parse_name(OsStr::new("child-tree-12-345")), None);
         assert_eq!(parse_name(OsStr::new("proctree-12-345-0-1")), None);
+    }
+
+    #[test]
+    fn namespace_scoped_cgroup_names_are_recognised() {
+        let name = "child-tree-12-345-0-91-92";
+        let owner = parse_name(OsStr::new(name)).unwrap();
+        assert_eq!(
+            owner.namespaces,
+            Some(super::Namespaces { pid: 91, time: 92 })
+        );
+        // The 0.2.0 parser requires exactly three fields after the prefix.
+        assert_ne!(
+            name.strip_prefix(super::PREFIX).unwrap().split('-').count(),
+            3
+        );
+        assert!(parse_name(OsStr::new("child-tree-12-345-0-91")).is_none());
     }
 }

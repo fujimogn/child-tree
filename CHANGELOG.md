@@ -28,6 +28,9 @@ three crates are released together with the same version.
 
 - Linux cgroup cleanup reaps orphaned children that became zombies before
   they appeared in an observation of `cgroup.procs`.
+- Linux stale cgroup cleanup checks PID and time namespace ownership before
+  stopping any remaining members. Groups created by older releases are
+  removed only when empty.
 - Linux waits keep groups running when a process has live threads or a
   member cannot be observed. A transient failed cgroup identity read is
   retried and never produces a cgroup name with a missing start time.

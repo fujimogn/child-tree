@@ -266,8 +266,29 @@ fn sweep_removes_a_dead_owners_cgroup() {
     let _sweep = sweep_lock();
     let (mut child, tree) = child_tree::spawn(&mut fixture("sleeper")).unwrap();
     let parent = tree.cgroup_path().unwrap().parent().unwrap().to_owned();
-    // PID 1's start time never matches, so the name marks a dead owner.
-    let stale = parent.join("child-tree-1-0-0");
+    let mut owner = fixture("sleeper").spawn().unwrap();
+    let owner_id = owner.id();
+    let owner_stat = std::fs::read_to_string(format!("/proc/{owner_id}/stat")).unwrap();
+    let start = owner_stat
+        .rsplit_once(") ")
+        .unwrap()
+        .1
+        .split_whitespace()
+        .nth(19)
+        .unwrap();
+    owner.kill().unwrap();
+    owner.wait().unwrap();
+    let leaf = tree
+        .cgroup_path()
+        .unwrap()
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap();
+    let namespace_suffix = leaf.split('-').skip(5).collect::<Vec<_>>().join("-");
+    let stale = parent.join(format!(
+        "child-tree-{owner_id}-{start}-0-{namespace_suffix}"
+    ));
     std::fs::create_dir(&stale).unwrap();
     let mut victim = fixture("sleeper").spawn().unwrap();
     std::fs::write(stale.join("cgroup.procs"), victim.id().to_string()).unwrap();
@@ -278,6 +299,31 @@ fn sweep_removes_a_dead_owners_cgroup() {
         assert!(Instant::now() < until, "sweep left the cgroup");
         linux::sweep_stale_cgroups().unwrap();
         thread::sleep(Duration::from_millis(10));
+    }
+    tree.close(&mut child).unwrap();
+}
+
+#[test]
+#[ignore = "needs a delegated cgroup: CHILD_TREE_TEST_CGROUP=1 cargo test -- --include-ignored"]
+fn sweep_does_not_kill_members_of_legacy_or_foreign_cgroups() {
+    require_cgroup();
+    let _sweep = sweep_lock();
+    let (mut child, tree) = child_tree::spawn(&mut fixture("sleeper")).unwrap();
+    let parent = tree.cgroup_path().unwrap().parent().unwrap();
+    for leaf in ["child-tree-1-0-234", "child-tree-1-0-234-0-0"] {
+        let path = parent.join(leaf);
+        std::fs::create_dir(&path).unwrap();
+        let mut member = fixture("sleeper").spawn().unwrap();
+        std::fs::write(path.join("cgroup.procs"), member.id().to_string()).unwrap();
+        let sweep = linux::sweep_stale_cgroups();
+        let status = member.try_wait().unwrap();
+        if status.is_none() {
+            member.kill().unwrap();
+            member.wait().unwrap();
+        }
+        std::fs::remove_dir(&path).unwrap();
+        sweep.unwrap();
+        assert!(status.is_none(), "{leaf}: sweep terminated a member");
     }
     tree.close(&mut child).unwrap();
 }

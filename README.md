@@ -172,9 +172,12 @@ declares a delegation that has no mark and fails instead of falling back when
 the path is wrong. `CgroupPolicy::Off` always uses the process group.
 
 Call `linux::sweep_stale_cgroups()` at startup to remove cgroups left by an
-owner that crashed. `linux::enable_subreaper()` (Linux 5.4+) makes orphaned
-members of a tree your children so the tree can reap them; it is process-wide
-and permanent.
+owner that crashed. With cgroups created by 0.2.1 or later, the sweep can
+stop remaining members when the owner has exited and its PID and time
+namespaces match the caller's. Older cgroups are removed only when they
+are empty. `linux::enable_subreaper()` (Linux 5.4+) makes orphaned members of
+a tree your children so the tree can reap them; it is process-wide and
+permanent.
 
 ### The spawn race
 

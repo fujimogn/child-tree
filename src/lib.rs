@@ -192,9 +192,11 @@ pub mod linux {
         ))
     }
 
-    /// Kill and remove cgroups left by owners that have died, and retry
-    /// cleanup this process could not finish. Returns the stale cgroups
-    /// found. Call it at startup; other OSes return 0.
+    /// Clean up cgroups left by owners that have died and retry cleanup
+    /// this process could not finish. It kills remaining members only for
+    /// owners in the same PID and time namespaces. Older groups without
+    /// namespace information are removed only when empty. Returns the
+    /// number of stale cgroups selected. Call at startup; other OSes return 0.
     pub fn sweep_stale_cgroups() -> io::Result<usize> {
         #[cfg(target_os = "linux")]
         return crate::linux_sys::sweep_stale_cgroups();
