@@ -4,6 +4,7 @@ use super::{
 };
 use crate::is_errno;
 use rustix::{
+    event::{PollFd, PollFlags, Timespec, poll},
     io::Errno,
     process::{Pid, PidfdFlags, WaitId, WaitIdOptions, getpid, pidfd_open, waitid},
 };
@@ -70,7 +71,16 @@ impl Ledger {
                 Err(error)
                     if error.kind() == io::ErrorKind::NotFound || is_errno(&error, Errno::SRCH) =>
                 {
-                    return false;
+                    // A hidden proc entry does not identify the process or prove
+                    // it was reaped. Readability alone can mean an unreaped zombie.
+                    let mut fds = [PollFd::new(&pidfd, PollFlags::IN)];
+                    let immediate = Timespec {
+                        tv_sec: 0,
+                        tv_nsec: 0,
+                    };
+                    let reaped = poll(&mut fds, Some(&immediate)).is_ok()
+                        && fds[0].revents().contains(PollFlags::HUP);
+                    return !reaped;
                 }
                 Err(_) => return true,
             };
