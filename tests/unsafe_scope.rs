@@ -19,48 +19,100 @@ fn read(path: &str) -> String {
         .replace("\r\n", "\n")
 }
 
-/// One use of `unsafe`: the kind and the function it sits in.
+/// One use of `unsafe`, including the named calls or declarations it covers.
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct Site {
     kind: &'static str,
     function: String,
+    calls: Vec<String>,
 }
 
 fn site(kind: &'static str, function: &str) -> Site {
     Site {
         kind,
         function: function.to_owned(),
+        calls: Vec::new(),
     }
+}
+
+fn with_calls(kind: &'static str, function: &str, calls: &[&str]) -> Site {
+    let mut site = site(kind, function);
+    site.calls = calls.iter().map(|call| (*call).to_string()).collect();
+    site.calls.sort();
+    site
 }
 
 /// Every `unsafe` keyword outside comments and strings, with the kind it
 /// introduces (`block`, `fn`, `extern`, `impl` or `trait`) and the name of
 /// the last `fn` seen before it (`-` before any), sorted.
 fn sites(path: &str) -> Vec<Site> {
-    let source = read(path);
-    let tokens = tokens(&source);
+    sites_in(path, &read(path))
+}
+
+fn sites_in(path: &str, source: &str) -> Vec<Site> {
+    let tokens = tokens(source);
     let mut function = String::from("-");
     let mut found = Vec::new();
     for (index, token) in tokens.iter().enumerate() {
         let next = tokens.get(index + 1).map_or("", String::as_str);
         match token.as_str() {
             "fn" => function = next.to_owned(),
-            "unsafe" => found.push(Site {
-                kind: match next {
+            "unsafe" => {
+                let kind = match next {
                     "{" => "block",
                     "fn" => "fn",
                     "extern" => "extern",
                     "impl" => "impl",
                     "trait" => "trait",
                     other => panic!("{path}: unexpected `unsafe {other}`"),
-                },
-                function: function.clone(),
-            }),
+                };
+                let mut found_site = site(kind, &function);
+                if matches!(kind, "block" | "extern") {
+                    let signature_and_body = &tokens[index + 1..];
+                    let opening = signature_and_body
+                        .iter()
+                        .position(|token| token == "{")
+                        .unwrap();
+                    found_site.calls = block_calls(&signature_and_body[opening + 1..]);
+                }
+                found.push(found_site);
+            }
             _ => {}
         }
     }
     found.sort();
     found
+}
+
+/// Named calls in a balanced body. For an extern block, function declarations
+/// have the same token shape. Include safe calls too so the list never has to
+/// infer which imports refer to FFI.
+fn block_calls(tokens: &[String]) -> Vec<String> {
+    let mut calls = Vec::new();
+    let mut nested = 0;
+    for (index, token) in tokens.iter().enumerate() {
+        match token.as_str() {
+            "{" => nested += 1,
+            "}" if nested == 0 => break,
+            "}" => nested -= 1,
+            "(" if index > 0 => {
+                let mut start = index - 1;
+                if !matches!(
+                    tokens[start].as_str(),
+                    "if" | "let" | "match" | "return" | "while"
+                ) && tokens[start].starts_with(|c: char| c.is_alphabetic() || c == '_')
+                {
+                    while start >= 3 && tokens[start - 2..start] == [":", ":"] {
+                        start -= 3;
+                    }
+                    calls.push(tokens[start..index].concat());
+                }
+            }
+            _ => {}
+        }
+    }
+    calls.sort();
+    calls
 }
 
 /// Identifiers and single punctuation characters, with comments, string
@@ -173,16 +225,87 @@ fn os_integration_tests_have_no_unsafe() {
 #[test]
 fn child_tree_windows_keeps_unsafe_to_its_system_calls() {
     let mut expected = vec![
-        site("block", "adopt_raw"),
-        site("block", "contains_raw"),
-        site("block", "counts"),
-        site("block", "new_kill_on_close"),
-        site("block", "send_ctrl_break"),
-        site("block", "set_kill_on_close"),
-        site("block", "terminate"),
-        site("block", "wait_raw"),
+        with_calls(
+            "block",
+            "adopt_raw",
+            &[
+                "GetCurrentProcess",
+                "DuplicateHandle",
+                "AssignProcessToJobObject",
+                "NtGetNextThread",
+                "ResumeThread",
+                "AdoptError::Assign",
+                "AdoptError::Hold",
+                "AdoptError::NotSuspended",
+                "AdoptError::Resume",
+                "AdoptError::Resume",
+                "AdoptError::ThreadCount",
+                "OwnedHandle::from_raw_handle",
+                "OwnedHandle::from_raw_handle",
+                "Err",
+                "Err",
+                "Err",
+                "Err",
+                "Err",
+                "Err",
+                "Ok",
+                "Some",
+                "Some",
+                "Some",
+                "Some",
+                "as_raw_handle",
+                "as_raw_handle",
+                "as_ref",
+                "as_ref",
+                "io::Error::last_os_error",
+                "io::Error::last_os_error",
+                "io::Error::last_os_error",
+                "io::Error::other",
+                "is_none",
+                "map_or",
+                "or",
+                "ptr::null_mut",
+                "ptr::null_mut",
+                "ptr::null_mut",
+            ],
+        ),
+        with_calls(
+            "block",
+            "contains_raw",
+            &["IsProcessInJob", "as_raw_handle"],
+        ),
+        with_calls(
+            "block",
+            "counts",
+            &["QueryInformationJobObject", "as_raw_handle", "cast"],
+        ),
+        with_calls(
+            "block",
+            "new_kill_on_close",
+            &[
+                "CreateJobObjectW",
+                "Err",
+                "OwnedHandle::from_raw_handle",
+                "io::Error::last_os_error",
+                "is_null",
+                "ptr::null",
+                "ptr::null",
+            ],
+        ),
+        with_calls("block", "send_ctrl_break", &["GenerateConsoleCtrlEvent"]),
+        with_calls(
+            "block",
+            "set_kill_on_close",
+            &["SetInformationJobObject", "as_raw_handle", "cast"],
+        ),
+        with_calls(
+            "block",
+            "terminate",
+            &["TerminateJobObject", "as_raw_handle"],
+        ),
+        with_calls("block", "wait_raw", &["WaitForSingleObject"]),
         // `NtGetNextThread`, which windows-sys does not declare.
-        site("extern", "-"),
+        with_calls("extern", "-", &["NtGetNextThread"]),
     ];
     expected.sort();
     assert_eq!(sites("crates/child-tree-windows/src/lib.rs"), expected);
@@ -191,10 +314,60 @@ fn child_tree_windows_keeps_unsafe_to_its_system_calls() {
 #[test]
 fn child_tree_macos_keeps_unsafe_to_its_system_calls() {
     let mut expected = vec![
-        site("block", "group_members"),
-        site("block", "pid_info"),
-        site("block", "read_sigchld"),
-        site("block", "wait_exit"),
+        with_calls(
+            "block",
+            "group_members",
+            &[
+                "libc::__error",
+                "libc::proc_listpgrppids",
+                "as_mut_ptr",
+                "cast",
+            ],
+        ),
+        with_calls(
+            "block",
+            "pid_info",
+            &[
+                "libc::proc_pidinfo",
+                "Err",
+                "Err",
+                "as_mut_ptr",
+                "assume_init",
+                "cast",
+                "into",
+                "io::Error::last_os_error",
+            ],
+        ),
+        with_calls(
+            "block",
+            "read_sigchld",
+            &[
+                "libc::sigaction",
+                "Err",
+                "as_mut_ptr",
+                "assume_init",
+                "io::Error::last_os_error",
+                "ptr::null",
+            ],
+        ),
+        with_calls(
+            "block",
+            "wait_exit",
+            &[
+                "libc::kevent",
+                "libc::kqueue",
+                "Err",
+                "Err",
+                "Ok",
+                "Ok",
+                "OwnedFd::from_raw_fd",
+                "Some",
+                "as_mut_ptr",
+                "assume_init",
+                "io::Error::last_os_error",
+                "io::Error::last_os_error",
+            ],
+        ),
     ];
     expected.sort();
     assert_eq!(sites("crates/child-tree-macos/src/lib.rs"), expected);
@@ -211,7 +384,7 @@ fn the_scanner_finds_each_kind() {
     assert_eq!(
         found,
         [
-            site("block", "a"),
+            with_calls("block", "a", &["x"]),
             site("extern", "a"),
             site("fn", "b"),
             site("impl", "c"),
@@ -235,4 +408,11 @@ fn the_scanner_skips_raw_literals() {
             .count(),
         1
     );
+}
+
+#[test]
+fn the_scanner_distinguishes_calls_inside_a_block() {
+    let original = "fn example() { unsafe { native::call(); } }";
+    let changed = "fn example() { unsafe { native::call(); { extra(); } } }";
+    assert_ne!(sites_in("original", original), sites_in("changed", changed));
 }
