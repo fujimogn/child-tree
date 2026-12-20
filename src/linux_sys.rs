@@ -38,10 +38,17 @@ const LEGACY_PREFIX: &str = "proctree-";
 /// The fields of `/proc/<pid>/stat` that child-tree reads.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Stat {
-    pub(crate) state: u8,
+    state: u8,
+    threads: u32,
     pub(crate) ppid: i32,
     pub(crate) pgrp: i32,
     pub(crate) start: u64,
+}
+
+impl Stat {
+    pub(crate) fn is_zombie(&self) -> bool {
+        self.state == b'Z' && self.threads == 1
+    }
 }
 
 #[cfg(test)]
@@ -63,13 +70,18 @@ pub(crate) struct StatReader {
 
 impl StatReader {
     pub(crate) fn read(&mut self, pid: i32) -> Option<Stat> {
+        self.try_read(pid).ok()
+    }
+
+    fn try_read(&mut self, pid: i32) -> io::Result<Stat> {
         use std::fmt::Write as _;
         #[cfg(test)]
         STAT_READS.with(|reads| reads.set(reads.get() + 1));
         self.path.clear();
         let _ = write!(self.path, "/proc/{pid}/stat");
-        read_small(&self.path, &mut self.text).ok()?;
+        read_small(&self.path, &mut self.text)?;
         parse_stat(&self.text)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid proc stat"))
     }
 }
 
@@ -100,13 +112,15 @@ fn parse_stat(text: &[u8]) -> Option<Stat> {
     let number = |field: &[u8]| std::str::from_utf8(field).ok()?.parse().ok();
     let ppid = number(fields.next()?)?;
     let pgrp = number(fields.next()?)?;
-    // starttime is field 22; state is field 3.
-    let start = std::str::from_utf8(fields.nth(22 - 6)?)
+    // num_threads is field 20, followed by itrealvalue and starttime.
+    let threads = std::str::from_utf8(fields.nth(20 - 6)?)
         .ok()?
         .parse()
         .ok()?;
+    let start = std::str::from_utf8(fields.nth(1)?).ok()?.parse().ok()?;
     Some(Stat {
         state,
+        threads,
         ppid,
         pgrp,
         start,
@@ -116,15 +130,47 @@ fn parse_stat(text: &[u8]) -> Option<Stat> {
 /// Every process whose process group is `pgrp`, zombies included, with what
 /// its `stat` showed.
 pub(crate) fn group_members(pgrp: i32) -> Vec<(i32, Stat)> {
+    scan_group(pgrp).0
+}
+
+pub(crate) fn group_zombies(pgrp: i32) -> Option<bool> {
+    let (members, complete) = scan_group(pgrp);
+    complete.then(|| !members.is_empty() && members.iter().all(|(_, stat)| stat.is_zombie()))
+}
+
+/// An unreadable process might belong to this group. Report it separately
+/// from the observed members so an incomplete scan cannot settle a tree.
+fn scan_group(pgrp: i32) -> (Vec<(i32, Stat)>, bool) {
     let Ok(entries) = fs::read_dir("/proc") else {
-        return Vec::new();
+        return (Vec::new(), false);
     };
     let mut reader = StatReader::default();
-    entries
-        .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse::<i32>().ok())
-        .filter_map(|pid| Some((pid, reader.read(pid)?)))
-        .filter(|(_, stat)| stat.pgrp == pgrp)
-        .collect()
+    let mut members = Vec::new();
+    let mut complete = true;
+    for entry in entries {
+        let Ok(entry) = entry else {
+            complete = false;
+            continue;
+        };
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse().ok())
+        else {
+            continue;
+        };
+        match reader.try_read(pid) {
+            Ok(stat) if stat.pgrp == pgrp => members.push((pid, stat)),
+            Err(error)
+                if error.kind() == io::ErrorKind::NotFound
+                    && Pid::from_raw(pid).is_some_and(|pid| {
+                        matches!(pidfd_open(pid, PidfdFlags::empty()), Err(Errno::SRCH))
+                    }) => {}
+            Err(_) => complete = false,
+            _ => {}
+        }
+    }
+    (members, complete)
 }
 
 /// A cgroup this process created for one tree.
@@ -693,7 +739,7 @@ impl Ledger {
             if stat.start != start {
                 return false;
             }
-            if stat.state != b'Z' || stat.ppid != me {
+            if !stat.is_zombie() || stat.ppid != me {
                 return true;
             }
             !matches!(
@@ -828,6 +874,14 @@ mod tests {
 
     use super::{STAT_READS, decide, parse_name, start_for, stat};
     use crate::linux::CgroupPolicy;
+
+    #[test]
+    fn a_zombie_leader_with_a_running_worker_is_not_a_zombie_process() {
+        let with_worker = b"1 (worker) Z 2 3 3 0 -1 0 0 0 0 0 0 0 0 0 21 1 2 0 319992";
+        let alone = b"1 (worker) Z 2 3 3 0 -1 0 0 0 0 0 0 0 0 0 21 1 1 0 319992";
+        assert!(!super::parse_stat(with_worker).unwrap().is_zombie());
+        assert!(super::parse_stat(alone).unwrap().is_zombie());
+    }
 
     #[test]
     fn a_failed_start_read_is_not_cached() {

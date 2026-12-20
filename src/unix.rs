@@ -283,7 +283,7 @@ impl Tree {
         // Settling is final, so a second scan must agree.
         match group_zombies(group)
             .filter(|&zombies| zombies)
-            .and(group_zombies(group))
+            .and_then(|_| group_zombies(group))
         {
             Some(true) => {
                 self.settled = Some(TreeState::Unreaped);
@@ -302,14 +302,14 @@ impl Tree {
                 cgroup
                     .members()
                     .into_iter()
-                    .filter(|&pid| reader.read(pid).is_some_and(|stat| stat.state != b'Z'))
+                    .filter(|&pid| reader.read(pid).is_some_and(|stat| !stat.is_zombie()))
                     .count()
             }
             None if self.settled.is_some() => return Some(0),
             // The scan already read each member's state.
             None => linux_sys::group_members(self.group.as_raw_nonzero().get())
                 .into_iter()
-                .filter(|(_, stat)| stat.state != b'Z')
+                .filter(|(_, stat)| !stat.is_zombie())
                 .count(),
         };
         u32::try_from(live).ok()
@@ -448,8 +448,7 @@ impl Scan {
 /// exiting); `None` when the members cannot be read.
 #[cfg(target_os = "linux")]
 fn group_zombies(group: i32) -> Option<bool> {
-    let members = linux_sys::group_members(group);
-    Some(!members.is_empty() && members.iter().all(|(_, stat)| stat.state == b'Z'))
+    linux_sys::group_zombies(group)
 }
 
 #[cfg(target_os = "macos")]
