@@ -243,6 +243,13 @@ impl Tree {
             if let Some(cgroup) = &self.cgroup
                 && (cgroup.populated()? || !self.ledger.is_empty())
             {
+                // Remember a vanished process group even while a member
+                // outside that group keeps the cgroup alive.
+                if self.settled.is_none()
+                    && test_kill_process_group(self.group) == Err(rustix::io::Errno::SRCH)
+                {
+                    self.settled = Some(TreeState::Empty);
+                }
                 return Ok(TreeState::Running);
             }
         }
@@ -565,6 +572,21 @@ mod tests {
         let mut child = sleeper();
         assert!(hold_with_missing_cgroup(true).finish(child.id()).is_err());
         assert!(!child.wait().unwrap().success());
+    }
+
+    #[test]
+    fn a_cgroup_can_be_running_after_its_process_group_is_settled() {
+        let mut child = sleeper();
+        let mut tree = hold_with_missing_cgroup(false).finish(child.id()).unwrap();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        tree.cgroup = Some(Cgroup::at("/nonexistent/child-tree-test".into()));
+        let unrelated_member = i32::try_from(std::process::id()).unwrap();
+        tree.ledger
+            .record([unrelated_member], tree.group.as_raw_nonzero().get());
+
+        assert_eq!(tree.state().unwrap(), TreeState::Running);
+        assert_eq!(tree.settled(), Some(TreeState::Empty));
     }
 }
 
