@@ -12,6 +12,8 @@ use std::{
         Mutex, OnceLock, PoisonError,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
+    thread,
+    time::Duration,
 };
 
 use rustix::{
@@ -22,7 +24,7 @@ use rustix::{
     },
 };
 
-use crate::{FallbackReason, linux::CgroupPolicy};
+use crate::{Deadline, FallbackReason, Poll, linux::CgroupPolicy, pause};
 
 /// Set once by `enable_subreaper`; only then can members become our orphans.
 pub(crate) static SUBREAPER: AtomicBool = AtomicBool::new(false);
@@ -443,15 +445,18 @@ impl Cgroup {
                 break;
             }
             for (pid, start) in strays {
-                // Pin the PID, then check it is still the process that was
-                // found, so a reused PID never moves another process.
+                // Recheck the discovered process immediately before the
+                // numeric write. A pidfd does not reserve the PID after exit.
                 let Some(raw) = Pid::from_raw(pid) else {
                     continue;
                 };
-                let Ok(_pin) = pidfd_open(raw, PidfdFlags::empty()) else {
+                let Ok(pin) = pidfd_open(raw, PidfdFlags::empty()) else {
                     continue;
                 };
-                if stat(pid).is_some_and(|stat| stat.start == start) {
+                if stat(pid).is_some_and(|stat| stat.start == start)
+                    && own().is_ok_and(|own| process_in_cgroup(raw, |name| name == own.name))
+                    && alive(&pin).unwrap_or(false)
+                {
                     // A stray that exited meanwhile needs no move.
                     let _ = fs::write(&procs, pid.to_string());
                 }
@@ -515,21 +520,12 @@ impl Cgroup {
     }
 
     fn holds(&self, pid: Pid) -> bool {
-        let mut text = Vec::new();
-        if read_small(format!("/proc/{}/cgroup", pid.as_raw_nonzero()), &mut text).is_err() {
-            return false;
-        }
-        let Ok(text) = std::str::from_utf8(&text) else {
-            return false;
-        };
-        text.lines()
-            .find_map(|line| line.strip_prefix("0::"))
-            .is_some_and(|name| {
-                name == self.name
-                    || name
-                        .strip_prefix(&self.name)
-                        .is_some_and(|rest| rest.starts_with('/'))
-            })
+        process_in_cgroup(pid, |name| {
+            name == self.name
+                || name
+                    .strip_prefix(&self.name)
+                    .is_some_and(|rest| rest.starts_with('/'))
+        })
     }
 
     /// Remove the cgroup once empty. `Ok(false)` leaves a busy cgroup.
@@ -572,62 +568,122 @@ impl Cgroup {
     /// stays, the error is returned, and the members moved so far are put
     /// back as far as the kernel allows: a member that exited, or that
     /// cannot be written back, stays where it is.
-    pub(crate) fn release(&self) -> io::Result<()> {
+    pub(crate) fn release(&self, limit: Duration) -> io::Result<()> {
         let own = own().map_err(|reason| {
             io::Error::other(format!("cannot read this process's cgroup: {reason:?}"))
         })?;
         let target = own.path.join("cgroup.procs");
         let mut moved = Vec::new();
-        let result = self.move_all(&target, &mut moved);
-        if result.is_err() {
-            let procs = self.path.join("cgroup.procs");
-            for (pid, pidfd) in moved {
-                // The pidfd still names the moved process; while it has not
-                // exited, `pid` is that process and not a reused number.
-                if alive(&pidfd) {
-                    let _ = fs::write(&procs, pid.to_string());
-                }
+        let Err(error) = self.move_all(&target, &mut moved, limit) else {
+            return Ok(());
+        };
+        let procs = self.path.join("cgroup.procs");
+        let mut failures = Vec::new();
+        for (pid, pidfd) in moved {
+            if let Err(error) = restore_member(pid, &pidfd, &own.name, &procs) {
+                failures.push(format!("PID {}: {error}", pid.as_raw_nonzero()));
             }
         }
-        result
+        if failures.is_empty() {
+            Err(error)
+        } else {
+            Err(io::Error::new(
+                error.kind(),
+                format!("{error}; could not restore {}", failures.join(", ")),
+            ))
+        }
     }
 
     fn move_all(
         &self,
         target: &Path,
-        moved: &mut Vec<(i32, rustix::fd::OwnedFd)>,
+        moved: &mut Vec<(Pid, rustix::fd::OwnedFd)>,
+        limit: Duration,
     ) -> io::Result<()> {
         // A member that forks while it is moved may leave its child behind;
         // each round moves what the previous one left.
-        for _ in 0..ADOPT_ROUNDS {
+        retry_detach(limit, || {
             for pid in self.members() {
                 let Some(raw) = Pid::from_raw(pid) else {
                     continue;
                 };
-                // Pin the PID, then check it is still a member, so a reused
-                // PID never moves another process.
+                // Keep the identity and recheck membership and liveness
+                // just before the kernel resolves the numeric PID.
                 let Ok(pin) = pidfd_open(raw, PidfdFlags::empty()) else {
                     continue;
                 };
-                if !self.holds(raw) {
+                if !self.holds(raw) || !alive(&pin)? {
                     continue;
                 }
                 match fs::write(target, pid.to_string()) {
-                    Ok(()) => moved.push((pid, pin)),
+                    Ok(()) => moved.push((raw, pin)),
                     // It exited meanwhile.
                     Err(error) if error.raw_os_error() == Some(Errno::SRCH.raw_os_error()) => {}
                     Err(error) => return Err(error),
                 }
             }
-            if !populated(&self.path)? && remove(&self.path)? {
-                return Ok(());
-            }
-        }
-        Err(io::Error::new(
-            io::ErrorKind::ResourceBusy,
-            "the tree's cgroup did not empty while its members were moved out",
-        ))
+            Ok(!populated(&self.path)? && remove(&self.path)?)
+        })
     }
+}
+
+fn process_in_cgroup(pid: Pid, matches: impl FnOnce(&str) -> bool) -> bool {
+    let mut text = Vec::new();
+    if read_small(format!("/proc/{}/cgroup", pid.as_raw_nonzero()), &mut text).is_err() {
+        return false;
+    }
+    let Ok(text) = std::str::from_utf8(&text) else {
+        return false;
+    };
+    text.lines()
+        .find_map(|line| line.strip_prefix("0::"))
+        .is_some_and(matches)
+}
+
+fn restore_member(
+    pid: Pid,
+    pidfd: &rustix::fd::OwnedFd,
+    current: &str,
+    target: &Path,
+) -> io::Result<()> {
+    let still_in_destination = process_in_cgroup(pid, |name| name == current);
+    if !alive(pidfd)? {
+        return Ok(());
+    }
+    if !still_in_destination {
+        return Err(io::Error::other(
+            "process is no longer known to be in the destination cgroup",
+        ));
+    }
+    match fs::write(target, pid.as_raw_nonzero().to_string()) {
+        Err(error) if error.raw_os_error() == Some(Errno::SRCH.raw_os_error()) => Ok(()),
+        result => result,
+    }
+}
+
+fn retry_detach(
+    limit: Duration,
+    mut move_round: impl FnMut() -> io::Result<bool>,
+) -> io::Result<()> {
+    let mut deadline = Deadline::after(limit);
+    let deadline = deadline.get();
+    let mut poll = Poll::new();
+    loop {
+        if move_round()? {
+            return Ok(());
+        }
+        let Some(wait) = pause(&mut poll, deadline) else {
+            break;
+        };
+        thread::sleep(wait);
+        if deadline.is_some_and(|at| std::time::Instant::now() >= at) {
+            break;
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::TimedOut,
+        "the tree's cgroup did not empty while its members were moved out",
+    ))
 }
 
 fn signal_all(
@@ -648,14 +704,14 @@ fn signal_all(
 
 /// Whether the process behind `pidfd` has not exited: a pidfd becomes
 /// readable when its process exits.
-fn alive(pidfd: &rustix::fd::OwnedFd) -> bool {
+fn alive(pidfd: &rustix::fd::OwnedFd) -> io::Result<bool> {
     use rustix::event::{PollFd, PollFlags, Timespec, poll};
     let zero = Timespec {
         tv_sec: 0,
         tv_nsec: 0,
     };
     let mut fds = [PollFd::new(pidfd, PollFlags::IN)];
-    poll(&mut fds, Some(&zero)).is_ok_and(|ready| ready == 0)
+    Ok(poll(&mut fds, Some(&zero))? == 0)
 }
 
 /// Rounds of moving descendants after the leader. Each round only finds
@@ -1150,5 +1206,27 @@ mod tests {
             3
         );
         assert!(parse_name(OsStr::new("child-tree-12-345-0-91")).is_none());
+    }
+
+    #[test]
+    fn detach_retries_a_member_that_takes_more_than_the_old_round_limit_to_exit() {
+        let mut rounds = 0;
+        let result = super::retry_detach(std::time::Duration::from_secs(1), || {
+            rounds += 1;
+            Ok(rounds > super::ADOPT_ROUNDS)
+        });
+        assert!(result.is_ok());
+    }
+
+    #[test]
+    fn detach_without_time_to_retry_attempts_one_move_round() {
+        let mut rounds = 0;
+        let error = super::retry_detach(std::time::Duration::ZERO, || {
+            rounds += 1;
+            Ok(false)
+        })
+        .unwrap_err();
+        assert_eq!(rounds, 1);
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
     }
 }

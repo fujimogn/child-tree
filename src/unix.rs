@@ -368,11 +368,11 @@ impl Tree {
     /// Stop holding the tree and leave what is left running. With a cgroup,
     /// its members go back to this process's cgroup and the cgroup is
     /// removed; if that fails, nothing changes and the error is returned.
-    pub(crate) fn detach(&mut self) -> io::Result<()> {
+    pub(crate) fn detach(&mut self, _limit: std::time::Duration) -> io::Result<()> {
         #[cfg(target_os = "linux")]
         {
             if let Some(cgroup) = &self.cgroup {
-                cgroup.release()?;
+                cgroup.release(_limit)?;
             }
             self.cgroup = None;
             // Members already orphaned to this process stay its children.

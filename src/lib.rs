@@ -371,7 +371,8 @@ impl Options {
     }
 
     /// How long [`Tree::stop`] and [`Tree::close`] wait for a killed tree to
-    /// empty before reporting `TimedOut`. The default is 5 seconds. A limit
+    /// empty before reporting `TimedOut`. On Linux, it also bounds retrying
+    /// the move out of a cgroup in `detach`. The default is 5 seconds. A limit
     /// too long to add to the clock, such as `Duration::MAX`, waits without
     /// a limit.
     pub fn drain_limit(mut self, limit: Duration) -> Self {
@@ -639,10 +640,12 @@ impl Tree {
     /// If that fails, the error hands the tree back, still holding its
     /// processes; the members already moved are put back as far as the
     /// kernel allows, and one that cannot be is left in this process's
-    /// cgroup. With a process group nothing is sent. The caller still owns
+    /// cgroup. The move on Linux uses [`Options::drain_limit`] as its retry
+    /// deadline and the error reports any member that could not be moved
+    /// back. With a process group nothing is sent. The caller still owns
     /// `Child`: wait for it, or drop it, as usual.
     pub fn detach(mut self) -> Result<(), DetachError> {
-        match self.inner.detach() {
+        match self.inner.detach(self.drain_limit.get()) {
             Ok(()) => Ok(()),
             Err(error) => Err(DetachError {
                 tree: Box::new(self),

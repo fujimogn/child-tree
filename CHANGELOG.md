@@ -31,6 +31,10 @@ three crates are released together with the same version.
 - Linux stale cgroup cleanup checks PID and time namespace ownership before
   stopping any remaining members. Groups created by older releases are
   removed only when empty.
+- Linux detach retries a busy cgroup up to the drain limit and reports
+  members it could not restore after a failed detach.
+- Reusing a Windows command after spawning a tree clears the flags that
+  child-tree applied, so a later spawn does not start suspended.
 - Linux waits keep groups running when a process has live threads or a
   member cannot be observed. A transient failed cgroup identity read is
   retried and never produces a cgroup name with a missing start time.
