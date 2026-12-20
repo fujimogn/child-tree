@@ -188,21 +188,26 @@ impl Drop for WaitingChild<'_> {
 }
 
 async fn wait_child(child: &mut Child, deadline: &mut Deadline) -> io::Result<Option<ExitStatus>> {
-    if let Some(status) = child.try_wait()? {
-        return Ok(Some(status));
-    }
-    let deadline = deadline.get().map(::tokio::time::Instant::from_std);
-    if deadline.is_some_and(|at| at <= ::tokio::time::Instant::now()) {
-        return Ok(None);
-    }
+    const RECHECK: Duration = Duration::from_millis(100);
+    let deadline = deadline.get();
     let stdin = child.stdin.take();
     let waiting = WaitingChild { child, stdin };
-    if let Some(at) = deadline {
-        match ::tokio::time::timeout_at(at, waiting.child.wait()).await {
-            Ok(status) => status.map(Some),
-            Err(_) => Ok(None),
+    loop {
+        if let Some(status) = waiting.child.try_wait()? {
+            return Ok(Some(status));
         }
-    } else {
-        waiting.child.wait().await.map(Some)
+        // Tokio's clock may be paused, and some platforms rely on a child
+        // exit notification. Recheck the child and the real deadline between
+        // bounded waits.
+        let wait = deadline.map_or(RECHECK, |at| {
+            at.saturating_duration_since(std::time::Instant::now())
+                .min(RECHECK)
+        });
+        if wait.is_zero() {
+            return Ok(None);
+        }
+        if let Ok(status) = ::tokio::time::timeout(wait, waiting.child.wait()).await {
+            return status.map(Some);
+        }
     }
 }

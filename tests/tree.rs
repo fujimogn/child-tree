@@ -780,6 +780,18 @@ async fn tokio_wait_timeout_returns_none_at_the_limit() {
     tree.close(&mut child).await.unwrap();
 }
 
+#[cfg(feature = "tokio")]
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn tokio_wait_timeout_respects_the_real_deadline_with_time_paused() {
+    let mut command = tokio::process::Command::from(fixture("sleeper"));
+    let (mut child, mut tree) = child_tree::tokio::spawn(&mut command).unwrap();
+    let limit = Duration::from_millis(30);
+    let started = Instant::now();
+    assert_eq!(tree.wait_timeout(&mut child, limit).await.unwrap(), None);
+    assert!(started.elapsed() >= limit);
+    tree.close(&mut child).await.unwrap();
+}
+
 /// The tokio `wait_timeout`, like the std one, leaves the child's stdin
 /// open: the child that exits once stdin closes is still running after it.
 #[cfg(feature = "tokio")]

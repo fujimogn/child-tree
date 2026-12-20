@@ -23,7 +23,7 @@ version = "1"
 
 [dev-dependencies.tokio]
 default-features = false
-features = ["process", "io-util", "time", "rt", "signal", "macros"]
+features = ["process", "io-util", "time", "rt", "signal", "macros", "test-util"]
 version = "1"
 
 [features]
