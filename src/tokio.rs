@@ -14,14 +14,15 @@
 //! # }
 //! ```
 //!
-//! A wait on `&mut self` that is cancelled, by dropping its future, leaves
+//! Waiting needs a tokio runtime with its time driver enabled. A wait on
+//! `&mut self` that is cancelled, by dropping its future, leaves
 //! the tree held and usable: nothing is killed, and the tree can be waited
 //! on again. [`Tree::close`] takes the tree, so cancelling it drops the tree,
 //! which kills what is left without waiting.
 
 use std::{io, path::Path, process::ExitStatus, time::Duration};
 
-use ::tokio::process::{Child, Command};
+use ::tokio::process::{Child, ChildStdin, Command};
 
 use crate::{
     Containment, Deadline, DetachError, Options, Poll, Stopped, TreeState, drain_timeout, pause,
@@ -87,22 +88,12 @@ impl Tree {
         limit: Duration,
     ) -> io::Result<Option<ExitStatus>> {
         self.inner.check_leader(child.id())?;
-        // tokio's `Child::wait` drops the child's stdin before it waits; the
-        // std `wait_timeout` leaves it open, so this polls `try_wait` instead.
-        let mut deadline = Deadline::after(limit);
-        let mut poll = Poll::new();
-        loop {
-            if let Some(status) = child.try_wait()? {
-                // As in the std `wait_timeout`: settle an emptied group while
-                // the leader's exit is fresh.
-                self.inner.inner.state()?;
-                return Ok(Some(status));
-            }
-            let Some(wait) = pause(&mut poll, deadline.get()) else {
-                return Ok(None);
-            };
-            ::tokio::time::sleep(wait).await;
+        let status = wait_child(child, &mut Deadline::after(limit)).await?;
+        if status.is_some() {
+            // Settle an emptied group while the leader's exit is fresh.
+            self.inner.inner.state()?;
         }
+        Ok(status)
     }
 
     /// See [`crate::Tree::wait_empty`].
@@ -116,9 +107,12 @@ impl Tree {
     }
 
     async fn settle(&mut self, child: &mut Child, mut deadline: Deadline) -> io::Result<TreeState> {
+        if wait_child(child, &mut deadline).await?.is_none() {
+            return Ok(TreeState::Running);
+        }
         let mut poll = Poll::new();
         loop {
-            let state = self.inner.state_of(child)?;
+            let state = self.inner.inner.state()?;
             if state.is_settled() {
                 return Ok(state);
             }
@@ -177,5 +171,38 @@ impl Tree {
                 tree: Box::new(Self { inner: *tree }),
                 error,
             })
+    }
+}
+
+// Tokio closes the stdin in Child::wait. Keep ownership here so a timed out
+// or dropped wait restores it to the caller's Child.
+struct WaitingChild<'a> {
+    child: &'a mut Child,
+    stdin: Option<ChildStdin>,
+}
+
+impl Drop for WaitingChild<'_> {
+    fn drop(&mut self) {
+        self.child.stdin = self.stdin.take();
+    }
+}
+
+async fn wait_child(child: &mut Child, deadline: &mut Deadline) -> io::Result<Option<ExitStatus>> {
+    if let Some(status) = child.try_wait()? {
+        return Ok(Some(status));
+    }
+    let deadline = deadline.get().map(::tokio::time::Instant::from_std);
+    if deadline.is_some_and(|at| at <= ::tokio::time::Instant::now()) {
+        return Ok(None);
+    }
+    let stdin = child.stdin.take();
+    let waiting = WaitingChild { child, stdin };
+    if let Some(at) = deadline {
+        match ::tokio::time::timeout_at(at, waiting.child.wait()).await {
+            Ok(status) => status.map(Some),
+            Err(_) => Ok(None),
+        }
+    } else {
+        waiting.child.wait().await.map(Some)
     }
 }

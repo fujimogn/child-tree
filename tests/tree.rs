@@ -777,3 +777,31 @@ async fn tokio_wait_timeout_leaves_stdin_open() {
     assert!(status.is_some_and(|status| status.success()));
     tree.close(&mut child).await.unwrap();
 }
+
+#[cfg(feature = "tokio")]
+#[tokio::test(flavor = "current_thread")]
+async fn cancelling_a_tokio_wait_restores_stdin() {
+    let mut command = tokio::process::Command::from(fixture("until_stdin_closes"));
+    command.stdin(Stdio::piped());
+    let (mut child, mut tree) = child_tree::tokio::spawn(&mut command).unwrap();
+    let result = tokio::time::timeout(
+        Duration::from_millis(50),
+        tree.wait_empty(&mut child, Duration::MAX),
+    )
+    .await;
+    assert!(result.is_err(), "the child should still be reading stdin");
+    drop(
+        child
+            .stdin
+            .take()
+            .expect("stdin was not restored on cancellation"),
+    );
+    assert!(
+        tree.wait_timeout(&mut child, LIMIT)
+            .await
+            .unwrap()
+            .unwrap()
+            .success()
+    );
+    tree.close(&mut child).await.unwrap();
+}
