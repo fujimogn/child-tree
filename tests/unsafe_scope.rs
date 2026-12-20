@@ -6,7 +6,10 @@
 //! The test reads the OS crates through the workspace, so it is left out of
 //! the published package.
 
-use std::{fs, path::Path};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
 /// A file of the workspace, with line ends as in the repository whatever
 /// the checkout made of them.
@@ -78,6 +81,8 @@ fn tokens(source: &str) -> Vec<String> {
                 at += 1;
             }
             at += 2;
+        } else if let Some(end) = raw_literal_end(&chars, at) {
+            at = end;
         } else if c == '"' {
             at += 1;
             while at < chars.len() && chars[at] != '"' {
@@ -108,16 +113,50 @@ fn tokens(source: &str) -> Vec<String> {
     tokens
 }
 
+fn raw_literal_end(chars: &[char], at: usize) -> Option<usize> {
+    let start = at + usize::from(matches!(chars[at], 'b' | 'c'));
+    if chars.get(start) != Some(&'r') {
+        return None;
+    }
+    let delimiter = &chars[start + 1..];
+    let hashes = delimiter.iter().take_while(|&&c| c == '#').count();
+    if delimiter.get(hashes) != Some(&'"') {
+        return None;
+    }
+    let body = start + 2 + hashes;
+    let closing_quote = chars[body..]
+        .windows(hashes + 1)
+        .position(|window| window[0] == '"' && window[1..] == delimiter[..hashes])
+        .expect("unterminated raw literal");
+    Some(body + closing_quote + 1 + hashes)
+}
+
+fn rust_files(dir: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    for entry in fs::read_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join(dir)).unwrap() {
+        let entry = entry.unwrap();
+        let path = dir.join(entry.file_name());
+        let kind = entry.file_type().unwrap();
+        if kind.is_dir() {
+            files.extend(rust_files(&path));
+        } else if kind.is_file() && path.extension().is_some_and(|ext| ext == "rs") {
+            files.push(path);
+        }
+    }
+    files.sort();
+    files
+}
+
+fn assert_no_unsafe(dir: &str) {
+    for path in rust_files(Path::new(dir)) {
+        assert_eq!(sites(path.to_str().unwrap()), [], "{}", path.display());
+    }
+}
+
 #[test]
 fn child_tree_has_no_unsafe_and_forbids_it() {
-    for path in [
-        "src/lib.rs",
-        "src/unix.rs",
-        "src/windows.rs",
-        "src/linux_sys.rs",
-        "src/tokio.rs",
-    ] {
-        assert_eq!(sites(path), [], "{path}");
+    for dir in ["src", "tests", "examples"] {
+        assert_no_unsafe(dir);
     }
     let lib = read("src/lib.rs");
     assert!(lib.contains("#![forbid(unsafe_code)]"));
@@ -126,22 +165,9 @@ fn child_tree_has_no_unsafe_and_forbids_it() {
 }
 
 #[test]
-fn every_source_file_of_child_tree_is_checked() {
-    let mut files: Vec<String> = fs::read_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("src"))
-        .unwrap()
-        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-        .collect();
-    files.sort();
-    assert_eq!(
-        files,
-        [
-            "lib.rs",
-            "linux_sys.rs",
-            "tokio.rs",
-            "unix.rs",
-            "windows.rs"
-        ]
-    );
+fn os_integration_tests_have_no_unsafe() {
+    assert_no_unsafe("crates/child-tree-macos/tests");
+    assert_no_unsafe("crates/child-tree-windows/tests");
 }
 
 #[test]
@@ -190,5 +216,23 @@ fn the_scanner_finds_each_kind() {
             site("fn", "b"),
             site("impl", "c"),
         ]
+    );
+}
+
+#[test]
+fn the_scanner_skips_raw_literals() {
+    let source = r###"fn example() {
+        let _ = r"unsafe {";
+        let _ = r#"embedded " unsafe { }"#;
+        let _ = br##"embedded "# unsafe { }"##;
+        let _ = cr#"embedded " unsafe { }"#;
+        unsafe { call() }
+    }"###;
+    assert_eq!(
+        tokens(source)
+            .iter()
+            .filter(|token| *token == "unsafe")
+            .count(),
+        1
     );
 }
