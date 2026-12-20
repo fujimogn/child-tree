@@ -8,6 +8,9 @@
 
 #![cfg(windows)]
 
+#[cfg(test)]
+mod adoption_tests;
+
 use std::{
     io, mem,
     os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle},
