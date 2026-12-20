@@ -10,7 +10,7 @@ name = "child-tree"
 readme = "README.md"
 repository = "https://github.com/fujimogn/child-tree"
 rust-version = "1.88"
-version = "0.2.1"
+version = "0.2.2"
 
 [package.metadata.docs.rs]
 all-features = true
@@ -43,11 +43,11 @@ version = "1"
 
 [target.'cfg(target_os = "macos")'.dependencies.child-tree-macos]
 path = "crates/child-tree-macos"
-version = "0.2.1"
+version = "0.2.2"
 
 [target."cfg(windows)".dependencies.child-tree-windows]
 path = "crates/child-tree-windows"
-version = "0.2.1"
+version = "0.2.2"
 
 [workspace]
 members = ["crates/child-tree-windows", "crates/child-tree-macos"]

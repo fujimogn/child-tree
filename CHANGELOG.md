@@ -8,6 +8,32 @@ three crates are released together with the same version.
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-20
+
+### Added
+
+- CI covers 64-bit Windows GNU as well as MSVC (#22).
+- [A runnable example](examples/tree_api.rs) uses the std and Tokio APIs.
+  Linux CI reports the example's binary size and duplicate code with
+  [mono-watch](https://github.com/fujimogn/mono-watch).
+
+### Changed
+
+- `child-tree-windows` accepts either the 0.101 or 0.61.2 Windows bindings.
+  [Unify the lockfile](docs/reference.md#sharing-windows-sys-with-other-crates)
+  when your Windows dependencies share 0.61.2.
+- On Windows, `AdoptError::ThreadEnumeration` distinguishes a failure to
+  list threads from a failure to resume the primary thread (#24).
+- Linux indexes the candidate children of each parent when moving descendants
+  into a cgroup. The std and Tokio APIs share the tree stop steps.
+
+### Fixed
+
+- Linux keeps tracking orphaned processes when a temporary error prevents
+  it from reading their state. A later cleanup can still reap them.
+- The [reference](docs/reference.md#linux-setup) explains when restricted
+  `/proc` visibility leaves a stale cgroup in place (#21).
+
 ## [0.2.1] - 2026-12-20
 
 ### Added
@@ -130,7 +156,8 @@ The first release on crates.io. It breaks the 0.1 API; the
 
 First public version, published on GitHub as proctree.
 
-[Unreleased]: https://github.com/fujimogn/child-tree/compare/v0.2.1...HEAD
+[Unreleased]: https://github.com/fujimogn/child-tree/compare/v0.2.2...HEAD
+[0.2.2]: https://github.com/fujimogn/child-tree/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/fujimogn/child-tree/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/fujimogn/child-tree/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/fujimogn/child-tree/compare/v0.1.0...v0.1.1
