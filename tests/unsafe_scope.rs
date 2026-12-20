@@ -374,6 +374,10 @@ fn child_tree_macos_keeps_unsafe_to_its_system_calls() {
     ];
     expected.sort();
     assert_eq!(sites("crates/child-tree-macos/src/lib.rs"), expected);
+    assert_no_unsafe_except(
+        "crates/child-tree-macos/src",
+        &["crates/child-tree-macos/src/lib.rs"],
+    );
 }
 
 #[test]

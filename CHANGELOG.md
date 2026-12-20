@@ -10,8 +10,9 @@ three crates are released together with the same version.
 
 ### Fixed
 
-- Linux keeps tracking recorded children and descendants when a restricted
-  `/proc` hides their status. A later cleanup can still reap them (#30).
+- With the subreaper enabled, Linux keeps tracking recorded descendants when
+  a restricted `/proc` hides their status. A later cleanup can still reap them
+  (#30).
 
 ### Tests
 
