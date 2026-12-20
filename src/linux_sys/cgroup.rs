@@ -316,7 +316,7 @@ pub(super) const ADOPT_ROUNDS: usize = 8;
 /// Each PID comes with its start time, to recognise it later.
 fn descendants(root: i32, candidates: &[i32]) -> Vec<(i32, u64)> {
     let mut reader = StatReader::default();
-    let table: Vec<(i32, i32, u64)> = candidates
+    let mut table: Vec<(i32, i32, u64)> = candidates
         .iter()
         .copied()
         .filter_map(|pid| {
@@ -330,14 +330,22 @@ fn descendants(root: i32, candidates: &[i32]) -> Vec<(i32, u64)> {
             Some((pid, parent, stat.start))
         })
         .collect();
+    traverse_descendants(root, &mut table)
+}
+
+fn traverse_descendants(root: i32, table: &mut [(i32, i32, u64)]) -> Vec<(i32, u64)> {
+    // Keep the original order among children of the same parent.
+    table.sort_by_key(|&(_, parent, _)| parent);
     let mut found = vec![(root, 0)];
     let mut next = 0;
     while next < found.len() {
         let parent = found[next].0;
+        let first_child = table.partition_point(|&(_, ppid, _)| ppid < parent);
         found.extend(
-            table
+            table[first_child..]
                 .iter()
-                .filter(|&&(pid, ppid, _)| ppid == parent && pid != root)
+                .take_while(|&&(_, ppid, _)| ppid == parent)
+                .filter(|&&(pid, _, _)| pid != root)
                 .map(|&(pid, _, start)| (pid, start)),
         );
         next += 1;
@@ -420,5 +428,27 @@ fn collect_members(path: &Path, members: &mut Vec<i32>) {
                 collect_members(&entry.path(), members);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::traverse_descendants;
+
+    #[test]
+    fn descendant_index_preserves_breadth_first_and_sibling_order() {
+        let mut processes = [
+            (101, 10, 102),
+            (200, 100, 201),
+            (100, 10, 101),
+            (400, 200, 401),
+            (10, 10, 11),
+            (500, 7, 501),
+            (300, 101, 301),
+        ];
+        assert_eq!(
+            traverse_descendants(10, &mut processes),
+            [(101, 102), (100, 101), (300, 301), (200, 201), (400, 401)]
+        );
     }
 }
