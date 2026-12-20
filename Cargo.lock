@@ -16,7 +16,7 @@ checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 
 [[package]]
 name = "child-tree"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "child-tree-macos",
  "child-tree-windows",
@@ -26,14 +26,14 @@ dependencies = [
 
 [[package]]
 name = "child-tree-macos"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "child-tree-windows"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "tokio",
  "windows-sys 0.101.0",

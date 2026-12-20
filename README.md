@@ -80,9 +80,14 @@ happens to the remaining processes.
 | --- | --- |
 | `tree.stop(&mut child, grace)` | Makes a polite request where supported, waits up to `grace`, then kills what is left. |
 | `tree.close(&mut child)` | Kills the tree and waits for it to settle, up to the drain limit. |
+| `tree.wait_empty(&mut child, limit)` | Waits for the leader to be reaped and the tree to settle. |
 | `tree.wait_timeout(&mut child, limit)` | Waits for the child alone. A timeout leaves the tree running. |
 | `tree.detach()` | On success, releases the tree and leaves the remaining processes running. |
 | `drop(tree)` | Starts stopping the tree without waiting. |
+
+On Linux and macOS, the first tree observation after the leader exits can run
+past the wait deadline. A process scan already in progress can also finish
+after the deadline.
 
 ## What each OS guarantees
 

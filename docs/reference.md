@@ -128,7 +128,9 @@ Stopping: `request_stop` sends the polite request and returns. `kill` kills
 every process at once and returns without waiting. `wait_empty` waits up to a
 limit for the tree to settle and reports a `TreeState`. Once the leader has
 exited, the first observation runs to completion even at a zero limit. An
-observation already in progress may finish after the deadline.
+observation already in progress may finish after the deadline. On Linux and
+macOS, later process-group scans for zombies check the deadline before
+starting, including the second scan that confirms a group holds only zombies.
 `wait_timeout` waits up to a limit for the child alone. Neither kills anything
 when its limit runs out. `stop` is `request_stop`, `wait_empty` up to `grace`, then `kill` and
 `wait_empty` up to the drain limit. It reports what happened in `Stopped`.
