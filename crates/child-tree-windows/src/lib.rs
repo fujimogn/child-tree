@@ -105,7 +105,9 @@ pub enum AdoptError {
     ThreadCount(usize),
     /// The child's thread was not suspended exactly once.
     NotSuspended(u32),
-    /// Another OS call needed to find or resume the thread failed.
+    /// The OS could not enumerate the child's threads.
+    ThreadEnumeration(io::Error),
+    /// The OS could not resume the suspended thread.
     Resume(io::Error),
     /// The child's handle could not be duplicated for the caller.
     Hold(io::Error),
@@ -126,6 +128,9 @@ impl std::fmt::Display for AdoptError {
                 f,
                 "child was not suspended exactly once (suspend count {count})"
             ),
+            Self::ThreadEnumeration(error) => {
+                write!(f, "cannot enumerate the child's threads: {error}")
+            }
             Self::Resume(error) => write!(f, "cannot resume the child: {error}"),
             Self::Hold(error) => write!(f, "cannot duplicate the child's handle: {error}"),
         }
@@ -138,9 +143,10 @@ impl From<AdoptError> for io::Error {
     fn from(error: AdoptError) -> Self {
         let kind = match &error {
             AdoptError::HandleUnavailable => io::ErrorKind::InvalidInput,
-            AdoptError::Assign(error) | AdoptError::Resume(error) | AdoptError::Hold(error) => {
-                error.kind()
-            }
+            AdoptError::Assign(error)
+            | AdoptError::ThreadEnumeration(error)
+            | AdoptError::Resume(error)
+            | AdoptError::Hold(error) => error.kind(),
             AdoptError::ThreadCount(_) | AdoptError::NotSuspended(_) => io::ErrorKind::InvalidData,
         };
         io::Error::new(kind, error)
@@ -283,7 +289,7 @@ impl Job {
                     break;
                 }
                 if status < 0 {
-                    return Err(AdoptError::Resume(io::Error::other(format!(
+                    return Err(AdoptError::ThreadEnumeration(io::Error::other(format!(
                         "NtGetNextThread failed with NTSTATUS {status:#010x}"
                     ))));
                 }
