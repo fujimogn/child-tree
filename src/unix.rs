@@ -213,8 +213,7 @@ impl Tree {
         #[cfg(target_os = "linux")]
         if let Some(cgroup) = &self.cgroup {
             let killed = cgroup.kill();
-            self.signal(Signal::KILL)?;
-            return killed;
+            return cgroup_kill_result(killed, self.signal(Signal::KILL));
         }
         self.signal(Signal::KILL)
     }
@@ -432,6 +431,21 @@ impl Tree {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn cgroup_kill_result(cgroup: io::Result<()>, group: io::Result<()>) -> io::Result<()> {
+    match group {
+        Err(error)
+            if cgroup.is_ok()
+                && error.raw_os_error() == Some(rustix::io::Errno::PERM.raw_os_error()) =>
+        {
+            // The cgroup kill succeeded. The subsequent settle check still
+            // reports a live process left outside the cgroup.
+            Ok(())
+        }
+        result => result.and(cgroup),
+    }
+}
+
 /// Spaces out the scans for zombies, which read every process on Linux:
 /// counting the calls that would scan, it scans on the 1st, 2nd, 4th and
 /// 8th, then on every 16th. A count, not a clock, keeps the tree small and
@@ -587,6 +601,18 @@ mod tests {
 
         assert_eq!(tree.state().unwrap(), TreeState::Running);
         assert_eq!(tree.settled(), Some(TreeState::Empty));
+    }
+
+    #[test]
+    fn a_successful_cgroup_kill_does_not_fail_on_group_permission() {
+        let denied = || {
+            Err(io::Error::from_raw_os_error(
+                rustix::io::Errno::PERM.raw_os_error(),
+            ))
+        };
+        assert!(cgroup_kill_result(Ok(()), denied()).is_ok());
+        assert!(cgroup_kill_result(denied(), denied()).is_err());
+        assert!(cgroup_kill_result(Ok(()), Err(io::Error::other("other failure"))).is_err());
     }
 }
 
