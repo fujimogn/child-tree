@@ -38,6 +38,16 @@ child-tree's Job nests inside any Job the parent is already in, such as on an
 SSH or CI session. `spawn` returns an error if the enclosing Job refuses
 assignment.
 
+### Sharing windows-sys with other crates
+
+If your Windows lockfile has both `windows-sys` 0.101.0 and 0.61.2 (for
+example, when using Tokio), you can use the older release for child-tree
+too. If every dependency allows it, this command unifies the two entries:
+
+```sh
+cargo update -p windows-sys@0.101.0 --precise 0.61.2
+```
+
 ## Linux setup
 
 The cgroup backend needs a cgroup v2 subtree delegated to your process. Under

@@ -45,6 +45,11 @@ jobs:
             printf 'Report incomplete. See the job log.\n\n' >> "$GITHUB_STEP_SUMMARY"
           fi
           cat "$RUNNER_TEMP/mono-watch-summary.md" >> "$GITHUB_STEP_SUMMARY"
+      - name: Check the older windows-sys release
+        if: matrix.os == 'windows-latest'
+        run: |
+          cargo update -p windows-sys@0.101.0 --precise 0.61.2
+          cargo check --workspace --locked --all-features --all-targets
 
   windows-gnu:
     if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository
@@ -66,6 +71,10 @@ jobs:
           $env:CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER = $linker
           $env:RUSTFLAGS = "$env:RUSTFLAGS -C dlltool=$dlltool"
           cargo +stable test --workspace --locked --all-features --target x86_64-pc-windows-gnu
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo +stable update -p windows-sys@0.101.0 --precise 0.61.2
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo +stable check --workspace --locked --all-features --all-targets --target x86_64-pc-windows-gnu
 
   # The cgroup scenarios, inside a service to which systemd delegates a cgroup.
   cgroup:
