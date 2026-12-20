@@ -19,7 +19,7 @@ use proc::{Namespaces, STAT_READS, parse_stat};
 #[cfg(test)]
 use rustix::{io::Errno, process::Pid};
 #[cfg(test)]
-use stale::{CgroupOwner, PREFIX, parse_name};
+use stale::{CgroupOwner, PREFIX};
 
 #[cfg(test)]
 mod tests;

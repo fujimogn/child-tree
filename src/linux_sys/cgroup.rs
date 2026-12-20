@@ -1,6 +1,6 @@
 use super::{
     placement::own,
-    proc::{StatReader, read_small, stat},
+    proc::{StatReader, cgroup_path, read_small, stat},
 };
 use crate::{Deadline, Poll, pause};
 use rustix::{
@@ -13,6 +13,16 @@ use std::{
     thread,
     time::Duration,
 };
+
+pub(super) const PROCS_FILE: &str = "cgroup.procs";
+pub(super) const KILL_FILE: &str = "cgroup.kill";
+
+pub(super) fn kill(path: &Path) -> io::Result<()> {
+    match fs::write(path.join(KILL_FILE), "1") {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
 
 /// A cgroup this process created for one tree.
 #[derive(Debug)]
@@ -44,7 +54,7 @@ impl Cgroup {
     /// that both left the group and lost its parent in that window is the
     /// remaining spawn race.
     pub(crate) fn add(&self, leader: u32) -> io::Result<()> {
-        let procs = self.path.join("cgroup.procs");
+        let procs = self.path.join(PROCS_FILE);
         fs::write(&procs, leader.to_string())?;
         let Ok(leader) = i32::try_from(leader) else {
             return Ok(());
@@ -79,10 +89,7 @@ impl Cgroup {
     }
 
     pub(crate) fn kill(&self) -> io::Result<()> {
-        match fs::write(self.path.join("cgroup.kill"), "1") {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-            result => result,
-        }
+        kill(&self.path)
     }
 
     pub(crate) fn populated(&self) -> io::Result<bool> {
@@ -156,12 +163,12 @@ impl Cgroup {
         let own = own().map_err(|reason| {
             io::Error::other(format!("cannot read this process's cgroup: {reason:?}"))
         })?;
-        let target = own.path.join("cgroup.procs");
+        let target = own.path.join(PROCS_FILE);
         let mut moved = Vec::new();
         let Err(error) = self.move_all(&target, &mut moved, limit) else {
             return Ok(());
         };
-        let procs = self.path.join("cgroup.procs");
+        let procs = self.path.join(PROCS_FILE);
         let mut failures = Vec::new();
         for (pid, pidfd) in moved {
             if let Err(error) = restore_member(pid, &pidfd, &own.name, &procs) {
@@ -219,9 +226,7 @@ fn process_in_cgroup(pid: Pid, matches: impl FnOnce(&str) -> bool) -> bool {
     let Ok(text) = std::str::from_utf8(&text) else {
         return false;
     };
-    text.lines()
-        .find_map(|line| line.strip_prefix("0::"))
-        .is_some_and(matches)
+    cgroup_path(text).is_some_and(matches)
 }
 
 fn restore_member(
@@ -382,7 +387,7 @@ fn try_remove(path: &Path) -> io::Result<Option<bool>> {
 /// The processes directly in the cgroup at `path`.
 fn read_procs(path: &Path, members: &mut Vec<i32>) {
     let mut procs = Vec::new();
-    if read_small(path.join("cgroup.procs"), &mut procs).is_ok() {
+    if read_small(path.join(PROCS_FILE), &mut procs).is_ok() {
         members.extend(
             procs
                 .split(|&byte| byte == b'\n')

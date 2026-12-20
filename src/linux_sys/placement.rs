@@ -1,7 +1,7 @@
 use super::{
-    cgroup::Cgroup,
-    proc::{Namespaces, self_start},
-    stale::PREFIX,
+    cgroup::{Cgroup, KILL_FILE, PROCS_FILE},
+    proc::{Namespaces, cgroup_path, self_start},
+    stale::CgroupOwner,
 };
 use crate::{FallbackReason, linux::CgroupPolicy};
 use rustix::process::getpid;
@@ -52,9 +52,7 @@ fn auto_delegated(own: &Own) -> bool {
 fn read_own() -> Result<Own, FallbackReason> {
     let cgroup =
         fs::read_to_string("/proc/self/cgroup").map_err(|_| FallbackReason::NoUnifiedHierarchy)?;
-    let name = cgroup
-        .lines()
-        .find_map(|line| line.strip_prefix("0::"))
+    let name = cgroup_path(&cgroup)
         .ok_or(FallbackReason::NoUnifiedHierarchy)?
         .to_owned();
     let mountinfo = fs::read_to_string("/proc/self/mountinfo")
@@ -107,14 +105,14 @@ pub(crate) fn decide(policy: &CgroupPolicy) -> io::Result<Result<Cgroup, Fallbac
             if !declared.is_absolute()
                 || !declared.starts_with(&own.mount)
                 || !own.path.starts_with(declared)
-                || !declared.join("cgroup.kill").exists()
+                || !declared.join(KILL_FILE).exists()
             {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     "the declared cgroup is not this process's cgroup or an ancestor with cgroup.kill",
                 ));
             }
-            for path in [declared.as_path(), &declared.join("cgroup.procs")] {
+            for path in [declared.as_path(), &declared.join(PROCS_FILE)] {
                 rustix::fs::access(path, rustix::fs::Access::WRITE_OK).map_err(|_| {
                     io::Error::new(
                         io::ErrorKind::PermissionDenied,
@@ -142,12 +140,11 @@ pub(crate) fn decide(policy: &CgroupPolicy) -> io::Result<Result<Cgroup, Fallbac
             };
         }
     };
-    let leaf = format!(
-        "{PREFIX}{}-{start}-{}-{}-{}",
-        getpid().as_raw_nonzero(),
+    let leaf = CgroupOwner::name(
+        getpid(),
+        start,
         SEQUENCE.fetch_add(1, Ordering::Relaxed),
-        namespaces.pid,
-        namespaces.time,
+        namespaces,
     );
     let path = own.path.join(&leaf);
     if let Err(error) = fs::create_dir(&path) {
@@ -156,7 +153,7 @@ pub(crate) fn decide(policy: &CgroupPolicy) -> io::Result<Result<Cgroup, Fallbac
             _ => Ok(Err(FallbackReason::CreateFailed(error.kind()))),
         };
     }
-    if !path.join("cgroup.kill").exists() {
+    if !path.join(KILL_FILE).exists() {
         let _ = fs::remove_dir(&path);
         return Ok(Err(FallbackReason::NoCgroupKill));
     }

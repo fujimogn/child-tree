@@ -1,6 +1,6 @@
 use std::{ffi::OsStr, fs, process::Command};
 
-use super::{STAT_READS, decide, parse_name};
+use super::{CgroupOwner, STAT_READS, decide};
 use crate::linux::CgroupPolicy;
 
 #[test]
@@ -85,18 +85,24 @@ fn stale_cgroup_names_of_both_prefixes_are_recognised() {
         start: 345,
         namespaces: None,
     });
-    assert_eq!(parse_name(OsStr::new("child-tree-12-345-0")), expected);
+    assert_eq!(
+        CgroupOwner::parse(OsStr::new("child-tree-12-345-0")),
+        expected
+    );
     // Left by an owner on 0.1.0, published as proctree.
-    assert_eq!(parse_name(OsStr::new("proctree-12-345-7")), expected);
-    assert_eq!(parse_name(OsStr::new("other-12-345-0")), None);
-    assert_eq!(parse_name(OsStr::new("child-tree-12-345")), None);
-    assert_eq!(parse_name(OsStr::new("proctree-12-345-0-1")), None);
+    assert_eq!(
+        CgroupOwner::parse(OsStr::new("proctree-12-345-7")),
+        expected
+    );
+    assert_eq!(CgroupOwner::parse(OsStr::new("other-12-345-0")), None);
+    assert_eq!(CgroupOwner::parse(OsStr::new("child-tree-12-345")), None);
+    assert_eq!(CgroupOwner::parse(OsStr::new("proctree-12-345-0-1")), None);
 }
 
 #[test]
 fn namespace_scoped_cgroup_names_are_recognised() {
     let name = "child-tree-12-345-0-91-92";
-    let owner = parse_name(OsStr::new(name)).unwrap();
+    let owner = CgroupOwner::parse(OsStr::new(name)).unwrap();
     assert_eq!(
         owner.namespaces,
         Some(super::Namespaces { pid: 91, time: 92 })
@@ -106,7 +112,7 @@ fn namespace_scoped_cgroup_names_are_recognised() {
         name.strip_prefix(super::PREFIX).unwrap().split('-').count(),
         3
     );
-    assert!(parse_name(OsStr::new("child-tree-12-345-0-91")).is_none());
+    assert!(CgroupOwner::parse(OsStr::new("child-tree-12-345-0-91")).is_none());
 }
 
 #[test]
@@ -129,4 +135,20 @@ fn detach_without_time_to_retry_attempts_one_move_round() {
     .unwrap_err();
     assert_eq!(rounds, 1);
     assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+}
+
+#[test]
+fn cgroup_name_round_trips_the_owner_and_namespaces() {
+    let pid = super::Pid::from_raw(12).unwrap();
+    let namespaces = super::Namespaces { pid: 91, time: 92 };
+    let name = CgroupOwner::name(pid, 345, 7, namespaces);
+    assert_eq!(name, "child-tree-12-345-7-91-92");
+    assert_eq!(
+        CgroupOwner::parse(OsStr::new(&name)),
+        Some(CgroupOwner {
+            pid,
+            start: 345,
+            namespaces: Some(namespaces)
+        })
+    );
 }

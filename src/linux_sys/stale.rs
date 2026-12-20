@@ -1,5 +1,5 @@
 use super::{
-    cgroup::{populated, remove},
+    cgroup::{kill, populated, remove},
     placement::own,
     proc::{Namespaces, proc_in_current_pid_namespace, stat},
     reap::drain_pending,
@@ -32,7 +32,7 @@ pub(crate) fn sweep_stale_cgroups() -> io::Result<usize> {
     }
     let mut stale = 0;
     for entry in fs::read_dir(&own.path)?.flatten() {
-        let Some(owner) = parse_name(&entry.file_name()) else {
+        let Some(owner) = CgroupOwner::parse(&entry.file_name()) else {
             continue;
         };
         if !entry
@@ -47,7 +47,7 @@ pub(crate) fn sweep_stale_cgroups() -> io::Result<usize> {
         let path = entry.path();
         if owner.namespaces.is_some() {
             stale += 1;
-            let _ = fs::write(path.join("cgroup.kill"), "1");
+            let _ = kill(&path);
         } else if populated(&path).unwrap_or(true) {
             // Old names cannot prove which namespace owns their PIDs.
             // rmdir below can reclaim only empty groups.
@@ -79,35 +79,44 @@ impl CgroupOwner {
             Err(_) => false,
         }
     }
-}
 
-/// `child-tree-<pid>-<start>-<sequence>-<pidns>-<timens>`, or the older
-/// three-number form. Older versions reject names with the namespace suffix.
-pub(super) fn parse_name(name: &OsStr) -> Option<CgroupOwner> {
-    let name = std::str::from_utf8(name.as_bytes()).ok()?;
-    let rest = name
-        .strip_prefix(PREFIX)
-        .or_else(|| name.strip_prefix(LEGACY_PREFIX))?;
-    let mut parts = rest.split('-');
-    let pid = parts
-        .next()?
-        .parse()
-        .ok()
-        .filter(|&pid| pid > 0)
-        .and_then(Pid::from_raw)?;
-    let start = parts.next()?.parse().ok()?;
-    parts.next()?.parse::<u64>().ok()?;
-    let namespaces = match parts.next() {
-        None => None,
-        Some(pid) if name.starts_with(PREFIX) => Some(Namespaces {
-            pid: pid.parse().ok()?,
-            time: parts.next()?.parse().ok()?,
-        }),
-        Some(_) => return None,
-    };
-    parts.next().is_none().then_some(CgroupOwner {
-        pid,
-        start,
-        namespaces,
-    })
+    pub(super) fn name(pid: Pid, start: u64, sequence: u64, namespaces: Namespaces) -> String {
+        format!(
+            "{PREFIX}{}-{start}-{sequence}-{}-{}",
+            pid.as_raw_nonzero(),
+            namespaces.pid,
+            namespaces.time
+        )
+    }
+
+    /// `child-tree-<pid>-<start>-<sequence>-<pidns>-<timens>`, or the older
+    /// three-number form. Older versions reject names with the namespace suffix.
+    pub(super) fn parse(name: &OsStr) -> Option<Self> {
+        let name = std::str::from_utf8(name.as_bytes()).ok()?;
+        let rest = name
+            .strip_prefix(PREFIX)
+            .or_else(|| name.strip_prefix(LEGACY_PREFIX))?;
+        let mut parts = rest.split('-');
+        let pid = parts
+            .next()?
+            .parse()
+            .ok()
+            .filter(|&pid| pid > 0)
+            .and_then(Pid::from_raw)?;
+        let start = parts.next()?.parse().ok()?;
+        parts.next()?.parse::<u64>().ok()?;
+        let namespaces = match parts.next() {
+            None => None,
+            Some(pid) if name.starts_with(PREFIX) => Some(Namespaces {
+                pid: pid.parse().ok()?,
+                time: parts.next()?.parse().ok()?,
+            }),
+            Some(_) => return None,
+        };
+        parts.next().is_none().then_some(Self {
+            pid,
+            start,
+            namespaces,
+        })
+    }
 }

@@ -191,3 +191,8 @@ pub(super) fn proc_in_current_pid_namespace() -> bool {
             })
     })
 }
+
+/// The path in the unified cgroup hierarchy, from a procfs cgroup file.
+pub(super) fn cgroup_path(text: &str) -> Option<&str> {
+    text.lines().find_map(|line| line.strip_prefix("0::"))
+}
