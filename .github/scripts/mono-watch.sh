@@ -27,7 +27,8 @@ if [[ ${GITHUB_REF:-} == refs/heads/main && ${PREVIOUS_SHA:-} =~ ^[0-9a-f]{40}$ 
 fi
 git fetch --depth=1 --no-tags origin "$base" >&2
 mkdir "$work/base"
-git archive FETCH_HEAD | tar -x -C "$work/base"
+# Keep fresh mtimes so Cargo cannot reuse the current build for this source.
+git archive FETCH_HEAD | tar -xm -C "$work/base"
 cp examples/tree_api.rs "$work/base/examples/tree_api.rs"
 build "$work/base/Cargo.toml"
 printf 'Change from `%s`\n\n```text\n' "$(git rev-parse --short FETCH_HEAD)"
