@@ -46,6 +46,27 @@ jobs:
           fi
           cat "$RUNNER_TEMP/mono-watch-summary.md" >> "$GITHUB_STEP_SUMMARY"
 
+  windows-gnu:
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: rustup target add --toolchain stable x86_64-pc-windows-gnu
+      - name: Test with MinGW-w64
+        shell: pwsh
+        run: |
+          $bin = 'C:/msys64/ucrt64/bin'
+          $linker = "$bin/x86_64-w64-mingw32-gcc.exe"
+          $dlltool = "$bin/dlltool.exe"
+          if (!(Test-Path $linker) -or !(Test-Path $dlltool)) {
+            & C:/msys64/usr/bin/bash.exe -lc 'pacman --noconfirm --needed -S mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-binutils'
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          $env:Path = "$bin;${env:Path}"
+          $env:CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER = $linker
+          $env:RUSTFLAGS = "$env:RUSTFLAGS -C dlltool=$dlltool"
+          cargo +stable test --workspace --locked --all-features --target x86_64-pc-windows-gnu
+
   # The cgroup scenarios, inside a service to which systemd delegates a cgroup.
   cgroup:
     if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository

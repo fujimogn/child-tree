@@ -37,10 +37,9 @@ use windows_sys::Win32::{
 
 // `NtGetNextThread` walks the threads of one process. windows-sys 0.101
 // declares it neither under Win32 nor under Wdk, so it is declared here, next
-// for use by `next_thread`. `raw-dylib` links ntdll without an
-// import library. Verified on MSVC; the GNU targets need `dlltool` for
-// `raw-dylib` and are not verified. On 32-bit x86 the name is imported
-// undecorated, as ntdll exports it; that target is not verified either.
+// for use by `next_thread`. `raw-dylib` links ntdll without a shipped
+// import library. CI tests x86-64 MSVC and GNU, which needs `dlltool`.
+// On untested 32-bit x86 the name is imported undecorated, as ntdll exports it.
 #[allow(unsafe_code)]
 #[cfg_attr(
     target_arch = "x86",

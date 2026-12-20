@@ -86,7 +86,7 @@ happens to the remaining processes.
 
 Check `tree.containment()` to see which backend and guarantees you have.
 
-| | Windows | Linux with delegation | Linux or macOS with a process group |
+| | Windows (x86-64 MSVC or GNU) | Linux with delegation | Linux or macOS with a process group |
 | --- | --- | --- | --- |
 | Mechanism | Job Object | cgroup v2 | New process group |
 | A descendant leaves the group | Still held | Usually held. A descendant can escape during spawn or leave a cgroup it can write to. | No longer held |
