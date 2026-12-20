@@ -74,6 +74,9 @@ the sweep leaves that cgroup alone.
 `linux::enable_subreaper()` (Linux 5.4+) makes orphaned members of
 a tree your children so the tree can reap them; it is process-wide and
 permanent.
+With a cgroup and restricted `/proc` visibility (for example, `hidepid=2`),
+`close` can return `TimedOut` if a tracked descendant becomes hidden after
+it is recorded and later becomes a zombie adopted by the subreaper.
 
 ## The spawn race
 
