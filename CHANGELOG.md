@@ -8,6 +8,8 @@ three crates are released together with the same version.
 
 ## [Unreleased]
 
+## [0.2.4]
+
 ### Fixed
 
 - With the subreaper enabled, Linux keeps tracking recorded descendants when
