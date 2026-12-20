@@ -1,74 +1,80 @@
 # child-tree
 
-[![Crates.io](https://img.shields.io/crates/v/child-tree)](https://crates.io/crates/child-tree)
+[![crates.io](https://img.shields.io/crates/v/child-tree)](https://crates.io/crates/child-tree)
 [![docs.rs](https://docs.rs/child-tree/badge.svg)](https://docs.rs/child-tree)
-[![Latest release](https://img.shields.io/github/v/release/fujimogn/child-tree)](https://github.com/fujimogn/child-tree/releases/latest)
+[![Windows, Linux and macOS](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-blue)](#what-each-os-guarantees)
+[![License](https://img.shields.io/crates/l/child-tree)](#license)
 
-Start and stop a child process with its descendants on Windows, Linux and macOS.
+**Stop a command and the processes it started.**
 
-Stopping a child can leave its helpers running and holding files, ports or pipes.
-child-tree keeps those helpers together with the child so you can stop them as a tree.
+You stop a dev server, a build or a test run, and a helper keeps going.
+The port is still taken. The file is still locked. Killing a process can leave
+its children running.
+
+child-tree starts a command and keeps its processes together so you can stop
+them with one call. Use the `Command` you already have, from std or Tokio.
 
 <a id="stop-a-whole-process-tree-with-one-call"></a>
+<a id="a-minimal-example"></a>
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/fujimogn/child-tree/v0.2.1/docs/assets/flow-dark.svg">
-  <img alt="Windows holds the child in a Job, delegated Linux uses a cgroup, and other Unix setups use a process group." src="https://raw.githubusercontent.com/fujimogn/child-tree/v0.2.1/docs/assets/flow-light.svg">
-</picture>
+## Stop a dev server
 
-On Windows, dropping the tree closes the Job. An explicit stop can terminate its members.
+Run this in a project with an npm `dev` script. Press Enter when you are
+done with the server.
 
-## A minimal example
-
-Pass a program and its arguments on the command line. This example starts it,
-asks the tree to stop, and gives it one second before forcing it to stop.
-
-```rust
-use std::{env, io, process::Command, time::Duration};
+```rust,no_run
+use std::{io, process::Command, time::Duration};
 
 fn main() -> io::Result<()> {
-    let mut args = env::args_os().skip(1);
-    let program = args
-        .next()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "pass a command to run"))?;
-    let (mut child, mut tree) = child_tree::spawn(Command::new(program).args(args))?;
-    tree.stop(&mut child, Duration::from_secs(1))?;
-    println!("The tree stopped.");
+    let npm = if cfg!(windows) { "npm.cmd" } else { "npm" };
+    let (mut child, mut tree) = child_tree::spawn(Command::new(npm).args(["run", "dev"]))?;
+
+    println!("Press Enter to stop the dev server.");
+    io::stdin().read_line(&mut String::new())?;
+    tree.stop(&mut child, Duration::from_secs(2))?;
+    println!("Server stopped.");
     Ok(())
 }
 ```
 
-For example, on Linux or macOS:
-
-```console
-$ cargo run -- sleep 60
-The tree stopped.
-```
+The returned `Child` still gives you pipes and an exit status. Dropping the
+`Tree` also starts cleanup if the function returns early.
+In this example, pressing Enter prints `Server stopped.` and frees the port.
 
 <a id="quick-start"></a>
 
 ## Quick start
 
-```toml
-[dependencies]
-child-tree = "0.2"
+```sh
+cargo add child-tree@0.2
+cargo add child-tree@0.2 --features tokio
 ```
 
-Call `child_tree::spawn` where you would call `Command::spawn`. Keep the
-returned `Child` for pipes and exit status, and the `Tree` to manage the descendants.
-Enable the `tokio` feature to use `child_tree::tokio::spawn` with a Tokio command.
+Use `child_tree::spawn` for std commands, or `child_tree::tokio::spawn` for Tokio.
+Keep both values it returns.
+
+## How it works
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/fujimogn/child-tree/HEAD/docs/assets/flow-dark.svg">
+  <img alt="Windows uses a Job, delegated Linux uses a cgroup, and other Unix setups use a process group." src="https://raw.githubusercontent.com/fujimogn/child-tree/HEAD/docs/assets/flow-light.svg">
+</picture>
 
 <a id="stop-in-steps-or-let-the-rest-run"></a>
+<a id="common-operations"></a>
 
-## Common operations
+## Stop it, let it go, or just wait
 
-| Call | What it does |
+An installer may finish and leave a service running on purpose. Choose what
+happens to the remaining processes.
+
+| Call | What happens |
 | --- | --- |
-| `tree.stop(&mut child, grace)` | Asks the tree to stop if the backend supports it, then kills what remains after the grace period. |
-| `tree.close(&mut child)` | Kills the tree and waits for it to settle. |
-| `tree.detach()` | Releases the tree and leaves its members running. |
+| `tree.stop(&mut child, grace)` | Makes a polite request where supported, waits up to `grace`, then kills what is left. |
+| `tree.close(&mut child)` | Kills the tree and waits for it to settle, up to the drain limit. |
 | `tree.wait_timeout(&mut child, limit)` | Waits for the child alone. A timeout leaves the tree running. |
-| `drop(tree)` | Starts cleanup without waiting for it to finish. |
+| `tree.detach()` | On success, releases the tree and leaves the remaining processes running. |
+| `drop(tree)` | Starts stopping the tree without waiting. |
 
 ## What each OS guarantees
 
@@ -77,18 +83,18 @@ Check `tree.containment()` to see which backend and guarantees you have.
 | | Windows | Linux with delegation | Linux or macOS with a process group |
 | --- | --- | --- | --- |
 | Mechanism | Job Object | cgroup v2 | New process group |
-| Descendant leaves the process group | Still held | Usually held. A descendant can escape during spawn or leave a cgroup it can write to. | No longer held |
-| Owner crashes | The Job stops its members. | Members may remain. Call `linux::sweep_stale_cgroups()` on restart. | Members may remain. |
-| Polite stop | Opt-in Ctrl+Break for the child's console group. | SIGTERM to the cgroup members and the group. | SIGTERM to the group. |
+| A descendant leaves the group | Still held | Usually held. A descendant can escape during spawn or leave a cgroup it can write to. | No longer held |
+| Your program crashes | The Job stops its members. | Members may remain. Call `linux::sweep_stale_cgroups()` on restart. | Members may remain. |
+| Polite stop | Opt-in Ctrl+Break for the child's console group. | SIGTERM to members and the group. | SIGTERM to the group. |
 
-The Unix backends also signal the process group. A group ID reused between
-checks can refer to a different group.
+The Unix backends signal the process group. A group ID reused between checks
+can refer to a different group.
 
 ### Linux setup
 
-To hold descendants that leave the process group, start your program in a
-delegated cgroup v2 scope, such as `systemd-run --user --scope -p Delegate=yes your-program`.
-Check `tree.containment()` afterwards. Without delegation the default can fall
+To get a delegated cgroup v2 scope, start your program with
+`systemd-run --user --scope -p Delegate=yes your-program`. Check
+`tree.containment()` afterwards. Without delegation the default can fall
 back to a process group.
 
 <a id="configure-it-in-code-not-the-environment"></a>
@@ -98,8 +104,8 @@ back to a process group.
 <a id="crates-in-this-repository"></a>
 <a id="not-included"></a>
 
-See the [reference](https://github.com/fujimogn/child-tree/blob/main/docs/reference.md)
-for settings, backend limits, supporting crates and measurements.
+The [reference](https://github.com/fujimogn/child-tree/blob/HEAD/docs/reference.md)
+has the settings, backend limits, supporting crates and measurements.
 
 ## Contributing
 
@@ -108,9 +114,9 @@ Rust version, the value from `tree.containment()`, and a small example.
 
 ## Security
 
-Use the [private reporting instructions](https://github.com/fujimogn/child-tree/blob/main/SECURITY.md).
+Use the [private reporting instructions](https://github.com/fujimogn/child-tree/blob/HEAD/SECURITY.md).
 
 ## License
 
-Choose [MIT](https://github.com/fujimogn/child-tree/blob/main/LICENSE-MIT)
-or [Apache-2.0](https://github.com/fujimogn/child-tree/blob/main/LICENSE-APACHE).
+Choose [MIT](https://github.com/fujimogn/child-tree/blob/HEAD/LICENSE-MIT)
+or [Apache-2.0](https://github.com/fujimogn/child-tree/blob/HEAD/LICENSE-APACHE).

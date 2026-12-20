@@ -3,9 +3,8 @@
 [![Crates.io](https://img.shields.io/crates/v/child-tree-windows)](https://crates.io/crates/child-tree-windows)
 [![docs.rs](https://docs.rs/child-tree-windows/badge.svg)](https://docs.rs/child-tree-windows)
 
-Hold a Windows child process and its descendants in a Job Object. Use
-[child-tree](https://crates.io/crates/child-tree) if you want the same API on
-Linux and macOS.
+Start with [child-tree](https://crates.io/crates/child-tree) to manage a
+process tree. Use this Windows crate when you need the Job Object itself.
 
 Create a Job with `Job::new_kill_on_close`. Start the child with `SPAWN_FLAGS`
 and pass it to `Job::adopt`. This puts the child in the Job before it resumes.

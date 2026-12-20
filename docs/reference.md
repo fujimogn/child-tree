@@ -1,6 +1,6 @@
 # child-tree reference
 
-Start with the [README](../README.md) for an example. The crates require Rust
+Start with the [README](https://github.com/fujimogn/child-tree/blob/HEAD/README.md) for an example. The crates require Rust
 1.88 or later.
 
 ## What each OS guarantees
@@ -28,10 +28,9 @@ stopped.
 ### Process groups and reused PIDs
 
 Both Unix backends signal the process group. The cgroup backend also signals
-the cgroup. child-tree
-stops signalling a group once it has seen it empty or holding only zombies
-(`TreeState::Unreaped`). If every member exits and the group ID is reused
-between checks, a later signal may reach a different group.
+the cgroup. child-tree stops signalling a group once it has seen it empty or
+holding only zombies (`TreeState::Unreaped`). If every member exits and the
+group ID is reused between checks, a later signal may reach a different group.
 
 ### Windows and an enclosing Job
 
@@ -150,17 +149,17 @@ termination. `wait_timeout` waits for the child alone. If the child succeeded,
 you can `detach` its remaining descendants or `close` the tree.
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/fujimogn/child-tree/v0.2.1/docs/assets/steps-dark.svg">
-  <img alt="Deciding when to stop, detach or close a process tree." src="https://raw.githubusercontent.com/fujimogn/child-tree/v0.2.1/docs/assets/steps-light.svg">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/fujimogn/child-tree/HEAD/docs/assets/steps-dark.svg">
+  <img alt="Deciding when to stop, detach or close a process tree." src="https://raw.githubusercontent.com/fujimogn/child-tree/HEAD/docs/assets/steps-light.svg">
 </picture>
 
 ## What it costs
 
 This table describes the 0.2.0 release. It does not measure the current
-wait implementation. See the [leader-exit measurements](measurements/linux-leader-wait.md)
+wait implementation. See the [leader-exit measurements](https://github.com/fujimogn/child-tree/blob/HEAD/docs/measurements/linux-leader-wait.md)
 for 0.2.1 results.
 
-Wall time with [`examples/latency.rs`](../examples/latency.rs) on 0.2.0: a
+Wall time with [`examples/latency.rs`](https://github.com/fujimogn/child-tree/blob/HEAD/examples/latency.rs) on 0.2.0: a
 release build, 200 spawns of `true` per run, p50 (p90), two runs each; where
 the runs differ, both are shown.
 
@@ -175,7 +174,7 @@ the runs differ, both are shown.
   snapshot of every thread in the system to resume the suspended child, about
   16 times std's; 0.1.1 walks only the child's threads, and the p50 of
   `spawn` fell from 21.6 ms to 1.64 ms, measured phase by phase in
-[the Windows spawn measurements](https://github.com/fujimogn/child-tree/blob/v0.2.0/docs/measurements/windows-spawn.md).
+[the Windows spawn measurements](https://github.com/fujimogn/child-tree/blob/HEAD/docs/measurements/windows-spawn.md).
 - On Linux with a cgroup, `spawn` looks for early forks only among the
   processes in your cgroup and the tree's. Subreaper cleanup can still scan
   all of `/proc`. Up to 0.1.0 the early-fork scan read all of
@@ -185,17 +184,17 @@ the runs differ, both are shown.
 
   <picture>
 
-    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/fujimogn/child-tree/v0.2.1/docs/assets/release/v0-1-1-spawn-4555-dark.svg">
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/fujimogn/child-tree/HEAD/docs/assets/release/v0-1-1-spawn-4555-dark.svg">
 
-    <img alt="Instructions for 200 spawns and closes with 4,555 processes: 27,659,138,594 in 0.1.0, 110,529,917 in 0.1.1" src="https://raw.githubusercontent.com/fujimogn/child-tree/v0.2.1/docs/assets/release/v0-1-1-spawn-4555-light.svg">
+    <img alt="Instructions for 200 spawns and closes with 4,555 processes: 27,659,138,594 in 0.1.0, 110,529,917 in 0.1.1" src="https://raw.githubusercontent.com/fujimogn/child-tree/HEAD/docs/assets/release/v0-1-1-spawn-4555-light.svg">
 
   </picture>
 
   The record is in
-[the Linux cgroup spawn measurements](https://github.com/fujimogn/child-tree/blob/v0.2.0/docs/measurements/linux-cgroup-spawn.md).
+[the Linux cgroup spawn measurements](https://github.com/fujimogn/child-tree/blob/HEAD/docs/measurements/linux-cgroup-spawn.md).
 - `close` includes waiting for the child to exit. On macOS and Windows it
   wakes when the child exits, as with a pidfd on Linux; the
-[0.2.0 release notes](https://github.com/fujimogn/child-tree/blob/v0.2.0/docs/release/v0-2-0.md#performance) compare it with
+[0.2.0 release notes](https://github.com/fujimogn/child-tree/blob/HEAD/docs/release/v0-2-0.md#performance) compare it with
   0.1.1.
 
 Conditions for the table: Linux 7.3 x86_64 VM with 32 vCPU, Apple M5 Pro on
@@ -208,13 +207,13 @@ Windows varies most between runs.
 | Crate | Use |
 | --- | --- |
 | `child-tree` | the cross-platform tree; start here |
-| [`child-tree-windows`](../crates/child-tree-windows) | the Windows Job Object underneath, for callers that need the Job itself |
-| [`child-tree-macos`](../crates/child-tree-macos) | read-only macOS process observations (group members, start time, zombie state, a wait for exit); `child-tree` uses it on macOS to count members, to tell a group of zombies and to wake when the child exits |
+| [`child-tree-windows`](https://github.com/fujimogn/child-tree/blob/HEAD/crates/child-tree-windows) | the Windows Job Object underneath, for callers that need the Job itself |
+| [`child-tree-macos`](https://github.com/fujimogn/child-tree/blob/HEAD/crates/child-tree-macos) | read-only macOS process observations (group members, start time, zombie state, a wait for exit); `child-tree` uses it on macOS to count members, to tell a group of zombies and to wake when the child exits |
 
 `child-tree` itself has no `unsafe` code. The two OS crates keep `unsafe` in a
 few small functions, each a single block around the system calls it wraps:
 child-tree-windows in eight and in the declaration of `NtGetNextThread`,
-child-tree-macos in four. [`tests/unsafe_scope.rs`](../tests/unsafe_scope.rs)
+child-tree-macos in four. [`tests/unsafe_scope.rs`](https://github.com/fujimogn/child-tree/blob/HEAD/tests/unsafe_scope.rs)
 reads the sources and fails on any other `unsafe`.
 
 ## Not included

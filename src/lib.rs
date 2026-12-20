@@ -27,7 +27,7 @@
 //! [`linux::CgroupPolicy`] and the drain limit), the `grace` of
 //! [`Tree::stop`], the limits of the waits, and the `tokio` feature. child-tree
 //! reads no environment variables and no configuration files. The
-//! [configuration reference](https://github.com/fujimogn/child-tree/blob/main/docs/reference.md#configure-it-in-code-not-the-environment)
+//! [configuration reference](https://github.com/fujimogn/child-tree/blob/HEAD/docs/reference.md#configure-it-in-code-not-the-environment)
 //! lists the settings and defaults.
 
 #![forbid(unsafe_code)]

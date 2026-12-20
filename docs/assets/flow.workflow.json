@@ -78,8 +78,8 @@
       "lane": "win",
       "col": 5,
       "type": "database",
-      "label": "Close",
-      "sublabel": "the Job"
+      "label": "Kill",
+      "sublabel": "Job members"
     },
     {
       "id": "c-spawn",

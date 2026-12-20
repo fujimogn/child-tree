@@ -345,16 +345,16 @@ rect.c-bg-rect { fill: var(--bg); }
           <text x="430" y="131" class="t-muted" font-size="8" text-anchor="middle">child runs</text>
         </g>
 
-        <g id="node-w-kill" data-node-id="w-kill" data-node-label="Close" tabindex="0" role="button" aria-label="Focus Close, the Job, Windows › kill / stop" aria-pressed="false" data-node-kind="database" data-node-sublabel="the Job" data-node-context="Windows › kill / stop">
-          <title>Close · the Job · Windows › kill / stop</title>
+        <g id="node-w-kill" data-node-id="w-kill" data-node-label="Kill" tabindex="0" role="button" aria-label="Focus Kill, Job members, Windows › kill / stop" aria-pressed="false" data-node-kind="database" data-node-sublabel="the Job" data-node-context="Windows › kill / stop">
+          <title>Kill · Job members · Windows › kill / stop</title>
           <rect x="579" y="93" width="92" height="52" rx="6" class="c-mask"/>
           <rect x="579" y="93" width="92" height="52" rx="6" class="c-database" stroke-width="1.5"/>
           <g aria-hidden="true" data-semantic-sigil="database" class="semantic-sigil s-database" transform="translate(585 99) scale(0.6875)">
             <ellipse cx="8" cy="4" rx="5" ry="2"/>
             <path d="M3 4v8c0 1.1 2.2 2 5 2s5-.9 5-2V4M3 8c0 1.1 2.2 2 5 2s5-.9 5-2"/>
           </g>
-          <text x="625" y="114" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">Close</text>
-          <text x="625" y="131" class="t-muted" font-size="8" text-anchor="middle">the Job</text>
+          <text x="625" y="114" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">Kill</text>
+          <text x="625" y="131" class="t-muted" font-size="8" text-anchor="middle">Job members</text>
         </g>
 
         <g id="node-c-spawn" data-node-id="c-spawn" data-node-label="Spawn" tabindex="0" role="button" aria-label="Focus Spawn, new group, Linux, delegated cgroup › spawn" aria-pressed="false" data-node-kind="frontend" data-node-sublabel="new group" data-node-context="Linux, delegated cgroup › spawn">
