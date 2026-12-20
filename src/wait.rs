@@ -43,9 +43,9 @@ impl Poll {
     }
 }
 
-/// A deadline `limit` from the first time it is asked for, so that a wait
-/// that ends at once never reads the clock. A limit too long to add to the
-/// clock is no deadline.
+/// A deadline `limit` from the first time it is asked for. Callers that
+/// finish without asking for the deadline never read the clock. A limit
+/// too long to add to the clock is no deadline.
 pub(crate) struct Deadline {
     limit: Duration,
     at: Option<Option<Instant>>,

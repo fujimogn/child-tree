@@ -126,10 +126,12 @@ Use `Delegated(path)` when your program must not run unheld by a cgroup, and
 
 Stopping: `request_stop` sends the polite request and returns. `kill` kills
 every process at once and returns without waiting. `wait_empty` waits up to a
-limit for the tree to settle and reports a `TreeState`; `wait_timeout` waits
-up to a limit for the child alone. Neither kills anything when its limit runs
-out. `stop` is `request_stop`, `wait_empty` up to `grace`, then `kill` and
-`wait_empty` up to the drain limit, and reports what happened in `Stopped`.
+limit for the tree to settle and reports a `TreeState`. Once the leader has
+exited, the first observation runs to completion even at a zero limit. An
+observation already in progress may finish after the deadline.
+`wait_timeout` waits up to a limit for the child alone. Neither kills anything
+when its limit runs out. `stop` is `request_stop`, `wait_empty` up to `grace`, then `kill` and
+`wait_empty` up to the drain limit. It reports what happened in `Stopped`.
 `close` kills and waits for the tree to settle, then releases it. `detach`
 releases the tree and leaves what is left running, as dropping a std `Child`
 does. Dropping a `Tree` kills it without waiting. `Tree` is `Send` and `Sync`.

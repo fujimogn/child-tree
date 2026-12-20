@@ -767,3 +767,15 @@ async fn cancelling_a_tokio_wait_restores_stdin() {
     );
     tree.close(&mut child).await.unwrap();
 }
+
+#[cfg(all(unix, feature = "tokio"))]
+#[tokio::test(flavor = "current_thread")]
+async fn zero_limit_tokio_wait_still_observes_an_exited_tree() {
+    let mut command = tokio::process::Command::from(fixture("until_stdin_closes"));
+    let (mut child, mut tree) = child_tree::tokio::spawn(&mut command).unwrap();
+    child.wait().await.unwrap();
+    assert_eq!(
+        tree.wait_empty(&mut child, Duration::ZERO).await.unwrap(),
+        TreeState::Empty
+    );
+}

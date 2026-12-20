@@ -494,8 +494,11 @@ impl Tree {
     /// Wait up to `limit` for the tree to settle: for the leader to be
     /// reaped and no member to be alive. Returns the last state seen, which
     /// is [`TreeState::Running`] when the limit ran out; nothing is killed,
-    /// so the caller decides what to do next. A `limit` too long to add to
-    /// the clock, such as `Duration::MAX`, waits without a limit.
+    /// so the caller decides what to do next. Once the leader has exited,
+    /// the first member observation runs to completion even at a zero limit.
+    /// Observations already in progress can finish after the deadline.
+    /// A `limit` too long to add to the clock, such as `Duration::MAX`, waits
+    /// without a limit.
     pub fn wait_empty(&mut self, child: &mut Child, limit: Duration) -> io::Result<TreeState> {
         self.check_leader(Some(child.id()))?;
         self.settle(child, Deadline::after(limit))
@@ -508,20 +511,32 @@ impl Tree {
         if self.wait_child(child, &mut deadline, &mut poll)?.is_none() {
             return Ok(TreeState::Running);
         }
-        loop {
-            let state = self.observe_members()?;
-            if state.is_settled() {
-                return Ok(state);
-            }
-            match pause(&mut poll, deadline.get()) {
-                Some(wait) => thread::sleep(wait),
-                None => return Ok(state),
-            }
+        let until = deadline.get();
+        let mut state = self.observe_members()?;
+        while !state.is_settled() {
+            let Some(wait) = pause(&mut poll, until) else {
+                break;
+            };
+            thread::sleep(wait);
+            state = self.observe_members_until(until)?;
         }
+        Ok(state)
     }
 
     fn observe_members(&mut self) -> io::Result<TreeState> {
         self.inner.state()
+    }
+
+    fn observe_members_until(&mut self, deadline: Option<Instant>) -> io::Result<TreeState> {
+        #[cfg(unix)]
+        {
+            self.inner.state_until(deadline)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = deadline;
+            self.observe_members()
+        }
     }
 
     fn pause_for_leader(
@@ -672,6 +687,39 @@ mod tests {
             .wait_timeout(&mut child, Duration::from_secs(20))
             .unwrap();
         assert!(status.is_some());
+        assert_eq!(tree.inner.settled(), Some(TreeState::Empty));
+    }
+
+    #[cfg(unix)]
+    fn exited_tree() -> (Child, Tree) {
+        let options = Options::new().cgroup(linux::CgroupPolicy::Off);
+        let (mut child, tree) = spawn_with(&mut Command::new("/usr/bin/true"), &options).unwrap();
+        child.wait().unwrap();
+        (child, tree)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn zero_limit_reports_an_exited_tree_as_empty() {
+        let (mut child, mut tree) = exited_tree();
+        assert_eq!(
+            tree.wait_empty(&mut child, Duration::ZERO).unwrap(),
+            TreeState::Empty
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn zero_limit_does_not_force_an_exited_tree() {
+        let (mut child, mut tree) = exited_tree();
+        assert!(!tree.stop(&mut child, Duration::ZERO).unwrap().forced);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn zero_limit_remembers_an_empty_process_group() {
+        let (mut child, mut tree) = exited_tree();
+        let _ = tree.wait_empty(&mut child, Duration::ZERO).unwrap();
         assert_eq!(tree.inner.settled(), Some(TreeState::Empty));
     }
 

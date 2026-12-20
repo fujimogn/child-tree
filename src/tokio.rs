@@ -112,16 +112,16 @@ impl Tree {
             return Ok(TreeState::Running);
         }
         let mut poll = Poll::new();
-        loop {
-            let state = self.inner.observe_members()?;
-            if state.is_settled() {
-                return Ok(state);
-            }
-            match pause(&mut poll, deadline.get()) {
-                Some(wait) => ::tokio::time::sleep(wait).await,
-                None => return Ok(state),
-            }
+        let until = deadline.get();
+        let mut state = self.inner.observe_members()?;
+        while !state.is_settled() {
+            let Some(wait) = pause(&mut poll, until) else {
+                break;
+            };
+            ::tokio::time::sleep(wait).await;
+            state = self.inner.observe_members_until(until)?;
         }
+        Ok(state)
     }
 
     /// See [`crate::Tree::stop`].

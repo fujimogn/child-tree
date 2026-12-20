@@ -15,6 +15,7 @@ use std::{
     io,
     os::unix::process::CommandExt,
     process::{Child, Command},
+    time::{Duration, Instant},
 };
 
 use rustix::process::{Pid, Signal, kill_process_group, test_kill_process_group};
@@ -25,7 +26,7 @@ use crate::linux_sys as observation;
 use crate::linux_sys::{self, Cgroup, Ledger, Pending, Placement};
 #[cfg(target_os = "macos")]
 use crate::macos_sys as observation;
-use crate::wait::Scan;
+use crate::wait::{Scan, remaining};
 use crate::{Backend, Containment, Escapes, Options, TreeState};
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -266,9 +267,20 @@ impl Tree {
 
     /// The state of the tree once its leader has been reaped.
     pub(crate) fn state(&mut self) -> io::Result<TreeState> {
+        self.state_until(None)
+    }
+
+    pub(crate) fn state_until(&mut self, deadline: Option<Instant>) -> io::Result<TreeState> {
         self.refresh_ledger();
         #[cfg(target_os = "linux")]
         {
+            if remaining(deadline, Duration::MAX).is_zero() {
+                if self.cgroup.is_none() {
+                    return self.group_state(deadline);
+                }
+                self.remember_vanished_group();
+                return Ok(TreeState::Running);
+            }
             self.ledger.reap();
             // A cgroup does not count zombies as members.
             if let Some(cgroup) = &self.cgroup
@@ -276,27 +288,32 @@ impl Tree {
             {
                 // Remember a vanished process group even while a member
                 // outside that group keeps the cgroup alive.
-                if self.settled.is_none()
-                    && test_kill_process_group(self.group) == Err(rustix::io::Errno::SRCH)
-                {
-                    self.settled = Some(TreeState::Empty);
-                }
+                self.remember_vanished_group();
                 return Ok(TreeState::Running);
             }
         }
-        self.group_state()
+        self.group_state(deadline)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn remember_vanished_group(&mut self) {
+        if self.settled.is_none()
+            && test_kill_process_group(self.group) == Err(rustix::io::Errno::SRCH)
+        {
+            self.settled = Some(TreeState::Empty);
+        }
     }
 
     /// The state of the process group, remembered once settled so that a
     /// reused group ID is never mistaken for the tree.
-    fn group_state(&mut self) -> io::Result<TreeState> {
+    fn group_state(&mut self, deadline: Option<Instant>) -> io::Result<TreeState> {
         if let Some(state) = self.settled {
             return Ok(state);
         }
         match test_kill_process_group(self.group) {
             // Linux accepts a signal to a zombie; macOS reports EPERM for it.
             #[cfg(target_os = "linux")]
-            Ok(()) => self.zombies_only(),
+            Ok(()) => self.zombies_only(deadline),
             #[cfg(not(target_os = "linux"))]
             Ok(()) => Ok(TreeState::Running),
             Err(rustix::io::Errno::SRCH) => {
@@ -304,15 +321,15 @@ impl Tree {
                 Ok(TreeState::Empty)
             }
             // A zombie, or a member owned by another user.
-            Err(rustix::io::Errno::PERM) => self.zombies_only(),
+            Err(rustix::io::Errno::PERM) => self.zombies_only(deadline),
             Err(error) => Err(error.into()),
         }
     }
 
     /// `Unreaped` when every member of the group is a zombie, settled so
     /// that no signal is sent again; otherwise `Running`.
-    fn zombies_only(&mut self) -> io::Result<TreeState> {
-        if !self.scan.due() {
+    fn zombies_only(&mut self, deadline: Option<Instant>) -> io::Result<TreeState> {
+        if remaining(deadline, Duration::MAX).is_zero() || !self.scan.due() {
             return Ok(TreeState::Running);
         }
         let group = self.group_id();
@@ -320,7 +337,7 @@ impl Tree {
         // snapshot: a member that forks while the scan passes may be missed.
         // Settling is final, so a second scan must agree.
         match observation::group_zombies(group)
-            .filter(|&zombies| zombies)
+            .filter(|&zombies| zombies && !remaining(deadline, Duration::MAX).is_zero())
             .and_then(|_| observation::group_zombies(group))
         {
             Some(true) => {
