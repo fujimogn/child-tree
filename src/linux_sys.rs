@@ -814,6 +814,11 @@ impl Ledger {
     /// dropped only when its process is certainly gone or is another
     /// process; on other errors it stays for the next attempt.
     pub(crate) fn reap(&mut self) {
+        let mut reader = StatReader::default();
+        self.reap_with(|pid| reader.try_read(pid));
+    }
+
+    fn reap_with(&mut self, mut read: impl FnMut(i32) -> io::Result<Stat>) {
         let me = getpid().as_raw_nonzero().get();
         self.entries.retain(|&(pid, start)| {
             let Some(raw) = Pid::from_raw(pid) else {
@@ -824,9 +829,15 @@ impl Ledger {
                 Err(Errno::SRCH) => return false,
                 Err(_) => return true,
             };
-            // The pidfd now pins the process the checks below look at.
-            let Some(stat) = stat(pid) else {
-                return false;
+            let stat = match read(pid) {
+                Ok(stat) => stat,
+                Err(error)
+                    if error.kind() == io::ErrorKind::NotFound
+                        || error.raw_os_error() == Some(Errno::SRCH.raw_os_error()) =>
+                {
+                    return false;
+                }
+                Err(_) => return true,
             };
             if stat.start != start {
                 return false;
@@ -1039,6 +1050,24 @@ mod tests {
 
     use super::{STAT_READS, decide, parse_name};
     use crate::linux::CgroupPolicy;
+
+    #[test]
+    fn ledger_keeps_a_member_when_proc_read_temporarily_fails() {
+        let mut child = Command::new("sleep").arg("5").spawn().unwrap();
+        let pid = i32::try_from(child.id()).unwrap();
+        let mut ledger = super::Ledger::default();
+        ledger.record([pid], 0);
+        ledger.reap_with(|pid_read| {
+            assert_eq!(pid_read, pid);
+            Err(super::Errno::MFILE.into())
+        });
+        let kept = !ledger.is_empty();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(kept, "transient stat failure dropped the live member");
+        ledger.reap();
+        assert!(ledger.is_empty(), "the reaped member was not removed");
+    }
 
     #[test]
     fn a_zombie_leader_with_a_running_worker_is_not_a_zombie_process() {
