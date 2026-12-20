@@ -131,16 +131,18 @@ impl Tree {
 
     /// Windows has no polite stop signal: Ctrl+Break to the leader's console
     /// process group when the caller opted in, else nothing. It is sent only
-    /// while the leader is alive, since the group is named by the leader's
-    /// PID, and while the job holds a process.
+    /// after checking the leader is alive. The retained handle keeps the
+    /// group's PID from being reused if the leader exits during the call.
     pub(crate) fn request_stop(&mut self) -> io::Result<()> {
-        if !self.ctrl_break
-            || child_tree_windows::wait_exit(&self.handle, Duration::ZERO)?
-            || self.job.counts()?.active == 0
-        {
+        if !self.ctrl_break || child_tree_windows::wait_exit(&self.handle, Duration::ZERO)? {
             return Ok(());
         }
-        child_tree_windows::send_ctrl_break(self.leader)
+        // A live leader belongs to the job. If the last process exits
+        // before delivery, a failed send no longer needs to stop anything.
+        match child_tree_windows::send_ctrl_break(self.leader) {
+            Err(_) if self.job.counts().is_ok_and(|counts| counts.active == 0) => Ok(()),
+            result => result,
+        }
     }
 
     /// A job does not count a process that has exited, so a tree never
