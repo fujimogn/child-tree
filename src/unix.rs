@@ -19,11 +19,11 @@ use std::{
 
 use rustix::process::{Pid, Signal, kill_process_group, test_kill_process_group};
 
-use crate::FallbackReason;
 #[cfg(target_os = "linux")]
 use crate::linux_sys::{self, Cgroup, Ledger, Pending};
 use crate::wait::Scan;
 use crate::{Backend, Containment, Escapes, Options, TreeState};
+use crate::{FallbackReason, is_errno};
 
 #[derive(Debug)]
 pub(crate) struct Tree {
@@ -171,6 +171,10 @@ impl Drop for Hold {
 }
 
 impl Tree {
+    fn group_id(&self) -> i32 {
+        self.group.as_raw_nonzero().get()
+    }
+
     pub(crate) fn leader(&self) -> u32 {
         self.leader
     }
@@ -285,7 +289,7 @@ impl Tree {
         if !self.scan.due() {
             return Ok(TreeState::Running);
         }
-        let group = self.group.as_raw_nonzero().get();
+        let group = self.group_id();
         // A scan reads each member at a different moment, so it is not a
         // snapshot: a member that forks while the scan passes may be missed.
         // Settling is final, so a second scan must agree.
@@ -315,7 +319,7 @@ impl Tree {
             }
             None if self.settled.is_some() => return Some(0),
             // The scan already read each member's state.
-            None => linux_sys::group_members(self.group.as_raw_nonzero().get())
+            None => linux_sys::group_members(self.group_id())
                 .into_iter()
                 .filter(|(_, stat)| !stat.is_zombie())
                 .count(),
@@ -329,7 +333,7 @@ impl Tree {
         if self.settled.is_some() {
             return Some(0);
         }
-        let members = macos_members(self.group.as_raw_nonzero().get())?;
+        let members = macos_members(self.group_id())?;
         let live = members
             .into_iter()
             .filter(|&pid| child_tree_macos::pid_info(pid).is_ok_and(|info| !exited(&info)))
@@ -348,18 +352,23 @@ impl Tree {
     #[cfg(target_os = "linux")]
     pub(crate) fn finish(&mut self) {
         if let Some(cgroup) = self.cgroup.take() {
-            let leader = self.group.as_raw_nonzero().get();
+            let leader = self.group_id();
             cgroup.reap_orphans(&mut self.ledger, leader);
             let cgroup = (!cgroup.remove().unwrap_or(false)).then_some(cgroup);
-            if cgroup.is_some() || !self.ledger.is_empty() {
-                linux_sys::push_pending(Pending {
-                    cgroup,
-                    leader,
-                    ledger: std::mem::take(&mut self.ledger),
-                });
-            }
+            self.leave_pending(cgroup);
         }
         linux_sys::drain_pending();
+    }
+
+    #[cfg(target_os = "linux")]
+    fn leave_pending(&mut self, cgroup: Option<Cgroup>) {
+        if cgroup.is_some() || !self.ledger.is_empty() {
+            linux_sys::push_pending(Pending {
+                cgroup,
+                leader: self.group_id(),
+                ledger: std::mem::take(&mut self.ledger),
+            });
+        }
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -367,7 +376,8 @@ impl Tree {
 
     /// Stop holding the tree and leave what is left running. With a cgroup,
     /// its members go back to this process's cgroup and the cgroup is
-    /// removed; if that fails, nothing changes and the error is returned.
+    /// removed. On failure, the tree is returned and moved members are
+    /// restored where possible.
     pub(crate) fn detach(&mut self, _limit: std::time::Duration) -> io::Result<()> {
         #[cfg(target_os = "linux")]
         {
@@ -395,7 +405,7 @@ impl Tree {
                 .map(Cgroup::members)
                 .unwrap_or_default();
             if self.settled.is_none() {
-                let group = self.group.as_raw_nonzero().get();
+                let group = self.group_id();
                 // Only the processes that can belong to the tree are looked
                 // at when there is a cgroup; otherwise every process.
                 match &self.cgroup {
@@ -409,7 +419,7 @@ impl Tree {
                     }
                 }
             }
-            let leader = self.group.as_raw_nonzero().get();
+            let leader = self.group_id();
             self.ledger.record(members, leader);
         }
     }
@@ -427,11 +437,7 @@ impl Tree {
             // macOS refuses a signal to a group of zombies: nothing is left
             // to stop. The group is not settled, since the leader may be one
             // of them and still unreaped.
-            Err(rustix::io::Errno::PERM)
-                if group_zombies(self.group.as_raw_nonzero().get()) == Some(true) =>
-            {
-                Ok(())
-            }
+            Err(rustix::io::Errno::PERM) if group_zombies(self.group_id()) == Some(true) => Ok(()),
             Err(error) => Err(error.into()),
         }
     }
@@ -440,10 +446,7 @@ impl Tree {
 #[cfg(target_os = "linux")]
 fn cgroup_kill_result(cgroup: io::Result<()>, group: io::Result<()>) -> io::Result<()> {
     match group {
-        Err(error)
-            if cgroup.is_ok()
-                && error.raw_os_error() == Some(rustix::io::Errno::PERM.raw_os_error()) =>
-        {
+        Err(error) if cgroup.is_ok() && is_errno(&error, rustix::io::Errno::PERM) => {
             // The cgroup kill succeeded. The subsequent settle check still
             // reports a live process left outside the cgroup.
             Ok(())
@@ -467,7 +470,7 @@ fn group_zombies(group: i32) -> Option<bool> {
         match child_tree_macos::pid_info(pid) {
             Ok(info) if exited(&info) => zombies += 1,
             // A member that exited and was reaped since the listing.
-            Err(error) if error.raw_os_error() == Some(rustix::io::Errno::SRCH.raw_os_error()) => {}
+            Err(error) if is_errno(&error, rustix::io::Errno::SRCH) => {}
             _ => return Some(false),
         }
     }
@@ -491,7 +494,10 @@ fn group_zombies(_: i32) -> Option<bool> {
 #[cfg(target_os = "macos")]
 fn macos_members(group: i32) -> Option<Vec<i32>> {
     use child_tree_macos::GroupMembers;
-    let mut buffer = vec![0; 64];
+    const INITIAL_CAPACITY: usize = 64;
+    const MAX_CAPACITY: usize = 1 << 20;
+    const GROWTH_FACTOR: usize = 4;
+    let mut buffer = vec![0; INITIAL_CAPACITY];
     loop {
         match child_tree_macos::group_members(group, &mut buffer).ok()? {
             GroupMembers::Empty => return Some(Vec::new()),
@@ -499,8 +505,8 @@ fn macos_members(group: i32) -> Option<Vec<i32>> {
                 buffer.truncate(count);
                 return Some(buffer);
             }
-            _ if buffer.len() >= 1 << 20 => return None,
-            _ => buffer.resize(buffer.len() * 4, 0),
+            _ if buffer.len() >= MAX_CAPACITY => return None,
+            _ => buffer.resize(buffer.len() * GROWTH_FACTOR, 0),
         }
     }
 }
@@ -518,14 +524,7 @@ impl Drop for Tree {
             }
             let _ = self.signal(Signal::KILL);
             let cgroup = self.cgroup.take();
-            let ledger = std::mem::take(&mut self.ledger);
-            if cgroup.is_some() || !ledger.is_empty() {
-                linux_sys::push_pending(Pending {
-                    cgroup,
-                    leader: self.group.as_raw_nonzero().get(),
-                    ledger,
-                });
-            }
+            self.leave_pending(cgroup);
         }
         #[cfg(not(target_os = "linux"))]
         let _ = self.signal(Signal::KILL);
@@ -611,11 +610,7 @@ impl Tree {
     /// Wait up to `limit` for the leader to exit, waking as soon as it does.
     /// The caller has checked that the leader is not reaped yet. Returns
     /// false at once where the leader cannot be watched.
-    pub(crate) fn wait_leader(
-        &self,
-        _leader: &std::process::Child,
-        limit: std::time::Duration,
-    ) -> bool {
+    pub(crate) fn wait_leader(&self, limit: std::time::Duration) -> bool {
         #[cfg(target_os = "linux")]
         {
             use rustix::{
@@ -633,7 +628,7 @@ impl Tree {
         }
         #[cfg(target_os = "macos")]
         {
-            child_tree_macos::wait_exit(self.group.as_raw_nonzero().get(), limit).is_ok()
+            child_tree_macos::wait_exit(self.group_id(), limit).is_ok()
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {

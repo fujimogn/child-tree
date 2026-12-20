@@ -1,3 +1,4 @@
+use crate::is_errno;
 use rustix::{
     io::Errno,
     process::{Pid, PidfdFlags, getpid, pidfd_open},
@@ -14,9 +15,10 @@ impl Namespaces {
     pub(super) fn current() -> io::Result<Self> {
         let pid = fs::metadata("/proc/self/ns/pid")?.ino();
         // Linux presents proc start times in the reader's time namespace.
+        const NO_TIME_NAMESPACE: u64 = 0;
         let time = match fs::metadata("/proc/self/ns/time") {
             Ok(metadata) => metadata.ino(),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => 0,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => NO_TIME_NAMESPACE,
             Err(error) => return Err(error),
         };
         Ok(Self { pid, time })
@@ -79,11 +81,13 @@ impl StatReader {
 /// one read for the data and one for the end.
 pub(crate) fn read_small(path: impl rustix::path::Arg, buffer: &mut Vec<u8>) -> io::Result<()> {
     use rustix::fs::{Mode, OFlags, open};
+    const MIN_SPARE: usize = 256;
+    const BUFFER_RESERVATION: usize = 4096;
     buffer.clear();
     let file = open(path, OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty())?;
     loop {
-        if buffer.capacity() - buffer.len() < 256 {
-            buffer.reserve(4096);
+        if buffer.capacity() - buffer.len() < MIN_SPARE {
+            buffer.reserve(BUFFER_RESERVATION);
         }
         if rustix::io::read(&file, rustix::buffer::spare_capacity(buffer))? == 0 {
             return Ok(());
@@ -149,7 +153,7 @@ fn scan_group(pgrp: i32) -> (Vec<(i32, Stat)>, bool) {
         };
         match reader.try_read(pid) {
             Ok(stat) if stat.pgrp == pgrp => members.push((pid, stat)),
-            Err(error) if error.raw_os_error() == Some(Errno::SRCH.raw_os_error()) => {}
+            Err(error) if is_errno(&error, Errno::SRCH) => {}
             Err(error)
                 if error.kind() == io::ErrorKind::NotFound
                     && Pid::from_raw(pid).is_some_and(|pid| {

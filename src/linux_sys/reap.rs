@@ -2,6 +2,7 @@ use super::{
     cgroup::Cgroup,
     proc::{Stat, StatReader},
 };
+use crate::is_errno;
 use rustix::{
     io::Errno,
     process::{Pid, PidfdFlags, WaitId, WaitIdOptions, getpid, pidfd_open, waitid},
@@ -67,8 +68,7 @@ impl Ledger {
             let stat = match read(pid) {
                 Ok(stat) => stat,
                 Err(error)
-                    if error.kind() == io::ErrorKind::NotFound
-                        || error.raw_os_error() == Some(Errno::SRCH.raw_os_error()) =>
+                    if error.kind() == io::ErrorKind::NotFound || is_errno(&error, Errno::SRCH) =>
                 {
                     return false;
                 }

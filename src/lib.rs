@@ -46,6 +46,11 @@ pub mod tokio;
 mod linux_sys;
 mod wait;
 use wait::{DRAIN_LIMIT, Deadline, Limit, Poll, pause, remaining};
+
+#[cfg(unix)]
+fn is_errno(error: &io::Error, errno: rustix::io::Errno) -> bool {
+    error.raw_os_error() == Some(errno.raw_os_error())
+}
 #[cfg(unix)]
 #[path = "unix.rs"]
 mod sys;
@@ -518,7 +523,7 @@ impl Tree {
         // The caller has checked that the child is still unreaped. Its PID
         // therefore identifies it throughout the OS wait.
         let left = remaining(deadline, Duration::MAX);
-        if self.inner.wait_leader(child, left) && child.try_wait()?.is_some() {
+        if self.inner.wait_leader(left) && child.try_wait()?.is_some() {
             return Ok(());
         }
         // A wait can finish before the child can be reaped. Back off if it

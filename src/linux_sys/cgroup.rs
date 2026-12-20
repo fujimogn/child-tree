@@ -2,6 +2,7 @@ use super::{
     placement::own,
     proc::{StatReader, cgroup_path, read_small, stat},
 };
+use crate::is_errno;
 use crate::{Deadline, Poll, pause};
 use rustix::{
     io::Errno,
@@ -209,7 +210,7 @@ impl Cgroup {
                 match fs::write(target, pid.to_string()) {
                     Ok(()) => moved.push((raw, pin)),
                     // It exited meanwhile.
-                    Err(error) if error.raw_os_error() == Some(Errno::SRCH.raw_os_error()) => {}
+                    Err(error) if is_errno(&error, Errno::SRCH) => {}
                     Err(error) => return Err(error),
                 }
             }
@@ -245,7 +246,7 @@ fn restore_member(
         ));
     }
     match fs::write(target, pid.as_raw_nonzero().to_string()) {
-        Err(error) if error.raw_os_error() == Some(Errno::SRCH.raw_os_error()) => Ok(()),
+        Err(error) if is_errno(&error, Errno::SRCH) => Ok(()),
         result => result,
     }
 }
@@ -282,7 +283,7 @@ pub(super) fn signal_all(
     let mut result = Ok(());
     for pid in members.into_iter().filter_map(Pid::from_raw) {
         if let Err(error) = signal(pid)
-            && error.raw_os_error() != Some(Errno::SRCH.raw_os_error())
+            && !is_errno(&error, Errno::SRCH)
             && result.is_ok()
         {
             result = Err(error);
@@ -379,7 +380,7 @@ fn try_remove(path: &Path) -> io::Result<Option<bool>> {
     match fs::remove_dir(path) {
         Ok(()) => Ok(Some(true)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Some(true)),
-        Err(error) if error.raw_os_error() == Some(Errno::BUSY.raw_os_error()) => Ok(None),
+        Err(error) if is_errno(&error, Errno::BUSY) => Ok(None),
         Err(error) => Err(error),
     }
 }
