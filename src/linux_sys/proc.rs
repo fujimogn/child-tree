@@ -1,0 +1,193 @@
+use rustix::{
+    io::Errno,
+    process::{Pid, PidfdFlags, getpid, pidfd_open},
+};
+use std::{fs, io, os::unix::fs::MetadataExt};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Namespaces {
+    pub(super) pid: u64,
+    pub(super) time: u64,
+}
+
+impl Namespaces {
+    pub(super) fn current() -> io::Result<Self> {
+        let pid = fs::metadata("/proc/self/ns/pid")?.ino();
+        // Linux presents proc start times in the reader's time namespace.
+        let time = match fs::metadata("/proc/self/ns/time") {
+            Ok(metadata) => metadata.ino(),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => 0,
+            Err(error) => return Err(error),
+        };
+        Ok(Self { pid, time })
+    }
+}
+
+/// The fields of `/proc/<pid>/stat` that child-tree reads.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Stat {
+    state: u8,
+    threads: u32,
+    pub(crate) ppid: i32,
+    pub(crate) pgrp: i32,
+    pub(crate) start: u64,
+}
+
+impl Stat {
+    pub(crate) fn is_zombie(&self) -> bool {
+        self.state == b'Z' && self.threads == 1
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// `stat` calls on this thread, for tests that bound a scan.
+    pub(crate) static STAT_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+pub(crate) fn stat(pid: i32) -> Option<Stat> {
+    StatReader::default().read(pid)
+}
+
+/// Reads `/proc/<pid>/stat` for many PIDs with one path and one buffer.
+#[derive(Default)]
+pub(crate) struct StatReader {
+    path: String,
+    text: Vec<u8>,
+}
+
+impl StatReader {
+    pub(crate) fn read(&mut self, pid: i32) -> Option<Stat> {
+        self.try_read(pid).ok()
+    }
+
+    pub(super) fn try_read(&mut self, pid: i32) -> io::Result<Stat> {
+        use std::fmt::Write as _;
+        #[cfg(test)]
+        STAT_READS.with(|reads| reads.set(reads.get() + 1));
+        self.path.clear();
+        let _ = write!(self.path, "/proc/{pid}/stat");
+        read_small(&self.path, &mut self.text)?;
+        parse_stat(&self.text)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid proc stat"))
+    }
+}
+
+/// Read a small file of procfs or cgroupfs whole into `buffer`. These files
+/// report no useful size, so none is asked for: the file is read into
+/// spare capacity until a read returns nothing, which for these files takes
+/// one read for the data and one for the end.
+pub(crate) fn read_small(path: impl rustix::path::Arg, buffer: &mut Vec<u8>) -> io::Result<()> {
+    use rustix::fs::{Mode, OFlags, open};
+    buffer.clear();
+    let file = open(path, OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty())?;
+    loop {
+        if buffer.capacity() - buffer.len() < 256 {
+            buffer.reserve(4096);
+        }
+        if rustix::io::read(&file, rustix::buffer::spare_capacity(buffer))? == 0 {
+            return Ok(());
+        }
+    }
+}
+
+pub(super) fn parse_stat(text: &[u8]) -> Option<Stat> {
+    // The command name may hold spaces and parentheses; it ends at the last
+    // ") ".
+    let at = text.windows(2).rposition(|pair| pair == b") ")?;
+    let mut fields = text[at + 2..].split(|&byte| byte == b' ');
+    let state = *fields.next()?.first()?;
+    let number = |field: &[u8]| std::str::from_utf8(field).ok()?.parse().ok();
+    let ppid = number(fields.next()?)?;
+    let pgrp = number(fields.next()?)?;
+    // num_threads is field 20, followed by itrealvalue and starttime.
+    let threads = std::str::from_utf8(fields.nth(20 - 6)?)
+        .ok()?
+        .parse()
+        .ok()?;
+    let start = std::str::from_utf8(fields.nth(1)?).ok()?.parse().ok()?;
+    Some(Stat {
+        state,
+        threads,
+        ppid,
+        pgrp,
+        start,
+    })
+}
+
+/// Every process whose process group is `pgrp`, zombies included, with what
+/// its `stat` showed.
+pub(crate) fn group_members(pgrp: i32) -> Vec<(i32, Stat)> {
+    scan_group(pgrp).0
+}
+
+pub(crate) fn group_zombies(pgrp: i32) -> Option<bool> {
+    let (members, complete) = scan_group(pgrp);
+    complete.then(|| !members.is_empty() && members.iter().all(|(_, stat)| stat.is_zombie()))
+}
+
+/// An unreadable process might belong to this group. Report it separately
+/// from the observed members so an incomplete scan cannot settle a tree.
+fn scan_group(pgrp: i32) -> (Vec<(i32, Stat)>, bool) {
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return (Vec::new(), false);
+    };
+    let mut reader = StatReader::default();
+    let mut members = Vec::new();
+    let mut complete = true;
+    for entry in entries {
+        let Ok(entry) = entry else {
+            complete = false;
+            continue;
+        };
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse().ok())
+        else {
+            continue;
+        };
+        match reader.try_read(pid) {
+            Ok(stat) if stat.pgrp == pgrp => members.push((pid, stat)),
+            Err(error) if error.raw_os_error() == Some(Errno::SRCH.raw_os_error()) => {}
+            Err(error)
+                if error.kind() == io::ErrorKind::NotFound
+                    && Pid::from_raw(pid).is_some_and(|pid| {
+                        matches!(pidfd_open(pid, PidfdFlags::empty()), Err(Errno::SRCH))
+                    }) => {}
+            Err(_) => complete = false,
+            _ => {}
+        }
+    }
+    (members, complete)
+}
+
+/// Read the start time each time a cgroup is named. Proc reports it in the
+/// reader's time namespace, which can change without a change of PID.
+pub(super) fn self_start() -> io::Result<u64> {
+    let mut text = Vec::new();
+    read_small("/proc/self/stat", &mut text)?;
+    parse_stat(&text)
+        .map(|stat| stat.start)
+        .ok_or_else(|| io::Error::other("cannot read this process's start time"))
+}
+
+pub(super) fn proc_in_current_pid_namespace() -> bool {
+    let me = getpid().as_raw_nonzero().get();
+    if !fs::read_link("/proc/self")
+        .is_ok_and(|path| path.to_str().and_then(|pid| pid.parse().ok()) == Some(me))
+    {
+        return false;
+    }
+    // When procfs is mounted in an ancestor namespace, NSpid contains
+    // multiple IDs even if the two numeric PIDs happen to be equal.
+    fs::read_to_string("/proc/self/status").is_ok_and(|status| {
+        status
+            .lines()
+            .find_map(|line| line.strip_prefix("NSpid:"))
+            .is_some_and(|ids| {
+                let mut ids = ids.split_whitespace();
+                ids.next().and_then(|pid| pid.parse().ok()) == Some(me) && ids.next().is_none()
+            })
+    })
+}
