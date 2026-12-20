@@ -84,6 +84,13 @@ fn adoption_reports_thread_enumeration_failure_after_assignment() {
         matches!(error, AdoptError::ThreadEnumeration(_)),
         "{error:?}"
     );
+    let error = io::Error::from(error);
+    assert!(matches!(
+        error
+            .get_ref()
+            .and_then(|source| source.downcast_ref::<AdoptError>()),
+        Some(AdoptError::ThreadEnumeration(_))
+    ));
     child.assert_cleaned_up(job);
 }
 
