@@ -34,9 +34,10 @@ group ID is reused between checks, a later signal may reach a different group.
 
 ### Windows and an enclosing Job
 
-child-tree's Job nests inside any Job the parent is already in, such as on an
-SSH or CI session. `spawn` returns an error if the enclosing Job refuses
-assignment.
+If the parent already belongs to a Job, as in some SSH or CI sessions,
+child-tree creates a nested Job when the enclosing Job allows it.
+`spawn` returns an error if the enclosing Job refuses assignment, for example
+when it has UI restrictions.
 
 ### Sharing windows-sys with other crates
 

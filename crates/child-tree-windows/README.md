@@ -8,8 +8,8 @@ process tree. Use this Windows crate when you need the Job Object itself.
 
 Create a Job with `Job::new_kill_on_close`. Start the child with `SPAWN_FLAGS`
 and pass it to `Job::adopt`. This puts the child in the Job before it resumes.
-Its members stop when the Job handle closes,
-including if its owner crashes.
+Its members stop when the last handle to the Job closes. This includes an
+owner crash when no other process holds a handle to the Job.
 
 | API | When to use it |
 | --- | --- |
