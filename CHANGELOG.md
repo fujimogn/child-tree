@@ -8,6 +8,34 @@ three crates are released together with the same version.
 
 ## [Unreleased]
 
+## [0.2.1]
+
+### Added
+
+- `Job::adopt_handle` adopts a suspended Windows child through a borrowed
+  process handle and returns an owned duplicate. Existing Tokio callers can
+  keep using `adopt_tokio_child` (#14).
+
+### Changed
+
+- Windows bindings now use windows-sys 0.101. The Rust minimum remains 1.88.
+- std and Tokio waits wake on leader exit. The [Linux measurements](docs/measurements/linux-leader-wait.md)
+  show the timing and syscall counts for a child that exits after 35 ms.
+- docs.rs builds the Tokio APIs. The published package leaves repository
+  documentation and workflow files out of the archive.
+
+### Fixed
+
+- Linux cgroup cleanup reaps orphaned children that became zombies before
+  they appeared in an observation of `cgroup.procs`.
+- Linux waits keep groups running when a process has live threads or a
+  member cannot be observed. A transient failed cgroup identity read is
+  retried and never produces a cgroup name with a missing start time.
+- cgroup stop attempts each signal and reports genuine failures. A successful
+  cgroup kill still proceeds to the drain check if its group denies signaling.
+- Windows checks for Ctrl+Break now wait for a readiness signal from the
+  grandchild (#18), and a successful request uses one fewer Job query (#17).
+
 ## [0.2.0] - 2026-12-19
 
 The first release on crates.io. It breaks the 0.1 API; the
@@ -88,7 +116,8 @@ The first release on crates.io. It breaks the 0.1 API; the
 
 First public version, published on GitHub as proctree.
 
-[Unreleased]: https://github.com/fujimogn/child-tree/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/fujimogn/child-tree/compare/v0.2.1...HEAD
+[0.2.1]: https://github.com/fujimogn/child-tree/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/fujimogn/child-tree/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/fujimogn/child-tree/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/fujimogn/child-tree/releases/tag/v0.1.0
