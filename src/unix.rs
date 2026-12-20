@@ -430,22 +430,47 @@ impl Tree {
         if self.settled.is_some() {
             return Ok(());
         }
-        match kill_process_group(self.group, signal) {
-            Ok(()) => Ok(()),
-            Err(rustix::io::Errno::SRCH) => {
-                self.settled = Some(TreeState::Empty);
-                Ok(())
-            }
-            // macOS refuses a signal to a group of zombies: nothing is left
-            // to stop. The group is not settled, since the leader may be one
-            // of them and still unreaped.
-            Err(rustix::io::Errno::PERM)
-                if observation::group_zombies(self.group_id()) == Some(true) =>
-            {
-                Ok(())
-            }
-            Err(error) => Err(error.into()),
-        }
+        self.settled = signal_state(
+            kill_process_group(self.group, signal),
+            || observation::group_zombies(self.group_id()),
+            || test_kill_process_group(self.group),
+        )?;
+        Ok(())
+    }
+}
+
+fn signal_state(
+    result: rustix::io::Result<()>,
+    group_zombies: impl FnOnce() -> Option<bool>,
+    _test_group: impl FnOnce() -> rustix::io::Result<()>,
+) -> io::Result<Option<TreeState>> {
+    use rustix::io::Errno;
+
+    match result {
+        Ok(()) => Ok(None),
+        Err(Errno::SRCH) => Ok(Some(TreeState::Empty)),
+        // macOS refuses a signal to a group of zombies: nothing is left
+        // to stop, but the leader may still need to be reaped.
+        Err(Errno::PERM) if group_zombies() == Some(true) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn permission_denied_confirms_the_group_disappeared_before_listing() {
+    use rustix::io::Errno;
+
+    // The last orphan was reaped between the signal and the listing.
+    let settled = signal_state(Err(Errno::PERM), || Some(false), || Err(Errno::SRCH));
+    assert_eq!(settled.unwrap(), Some(TreeState::Empty));
+
+    for still_unconfirmed in [Ok(()), Err(Errno::PERM), Err(Errno::INTR)] {
+        let result = signal_state(Err(Errno::PERM), || Some(false), || still_unconfirmed);
+        assert_eq!(
+            result.unwrap_err().raw_os_error(),
+            Some(Errno::PERM.raw_os_error())
+        );
     }
 }
 
