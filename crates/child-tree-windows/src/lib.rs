@@ -10,7 +10,7 @@
 
 use std::{
     io, mem,
-    os::windows::io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle, RawHandle},
+    os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle, RawHandle},
     ptr,
     time::Duration,
 };
@@ -213,6 +213,17 @@ impl Job {
     pub fn adopt(&self, child: &impl AsHandle) -> Result<(), AdoptError> {
         self.adopt_raw(child.as_handle().as_raw_handle(), false)
             .map(|_| ())
+    }
+
+    /// Adopt a suspended child process by its borrowed handle and return
+    /// a duplicate with the same access rights. See [`Job::adopt`] for the
+    /// spawn and cleanup contract. This entry point needs no runtime feature.
+    ///
+    /// The duplicate keeps the process ID from being reused and can be
+    /// passed to [`wait_exit`].
+    pub fn adopt_handle(&self, process: BorrowedHandle<'_>) -> Result<OwnedHandle, AdoptError> {
+        self.adopt_raw(process.as_raw_handle(), true)?
+            .ok_or(AdoptError::HandleUnavailable)
     }
 
     /// [`Job::adopt`] for a tokio child. A child that tokio has already

@@ -8,7 +8,7 @@
 
 use std::{
     io::{BufRead, BufReader, Read},
-    os::windows::process::CommandExt,
+    os::windows::{io::AsHandle, process::CommandExt},
     process::{Child, ChildStdout, Command, Stdio},
     sync::mpsc,
     thread,
@@ -39,6 +39,27 @@ fn spawn_owned(job: &Job, role: &str) -> Child {
         panic!("adopt failed: {error}");
     }
     child
+}
+
+#[test]
+fn a_borrowed_process_handle_can_be_adopted_and_held() {
+    let job = Job::new_kill_on_close().unwrap();
+    let mut child = fixture("sleeper")
+        .creation_flags(SPAWN_FLAGS)
+        .spawn()
+        .unwrap();
+    let held = match job.adopt_handle(child.as_handle()) {
+        Ok(held) => held,
+        Err(error) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("adopt_handle failed: {error}");
+        }
+    };
+    assert!(job.contains(&held).unwrap());
+    job.terminate(EXIT_CODE).unwrap();
+    assert_eq!(child.wait().unwrap().code(), Some(EXIT_CODE as i32));
+    assert!(child_tree_windows::wait_exit(&held, LIMIT).unwrap());
 }
 
 /// Read lines until `marker` within `LIMIT`, then hand the rest of the pipe
