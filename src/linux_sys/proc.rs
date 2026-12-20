@@ -200,3 +200,23 @@ pub(super) fn proc_in_current_pid_namespace() -> bool {
 pub(super) fn cgroup_path(text: &str) -> Option<&str> {
     text.lines().find_map(|line| line.strip_prefix("0::"))
 }
+
+pub(crate) fn count_group(group: i32) -> Option<u32> {
+    let live = group_members(group)
+        .into_iter()
+        .filter(|(_, stat)| !stat.is_zombie())
+        .count();
+    u32::try_from(live).ok()
+}
+
+pub(crate) fn wait_leader(group: Pid, limit: std::time::Duration) -> bool {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    let Ok(pidfd) = pidfd_open(group, PidfdFlags::empty()) else {
+        return false;
+    };
+    let timeout = Timespec::try_from(limit).unwrap_or(Timespec {
+        tv_sec: i64::MAX,
+        tv_nsec: 0,
+    });
+    poll(&mut [PollFd::new(&pidfd, PollFlags::IN)], Some(&timeout)).is_ok()
+}

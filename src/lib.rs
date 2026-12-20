@@ -44,10 +44,12 @@ pub mod tokio;
 
 #[cfg(target_os = "linux")]
 mod linux_sys;
+#[cfg(target_os = "macos")]
+mod macos_sys;
 mod wait;
 use wait::{DRAIN_LIMIT, Deadline, Limit, Poll, pause, remaining};
 
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn is_errno(error: &io::Error, errno: rustix::io::Errno) -> bool {
     error.raw_os_error() == Some(errno.raw_os_error())
 }

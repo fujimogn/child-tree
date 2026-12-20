@@ -17,7 +17,7 @@ use std::{
 };
 
 /// Set once by `enable_subreaper`; only then can members become our orphans.
-pub(crate) static SUBREAPER: AtomicBool = AtomicBool::new(false);
+static SUBREAPER: AtomicBool = AtomicBool::new(false);
 
 static PENDING: Mutex<Vec<Pending>> = Mutex::new(Vec::new());
 
@@ -171,7 +171,7 @@ impl Cgroup {
     /// Their proc entries still give their parent and cgroup while the
     /// directory exists. Select only children of this subreaper.
     pub(crate) fn reap_orphans(&self, ledger: &mut Ledger, leader: i32) {
-        if !SUBREAPER.load(Ordering::Acquire) {
+        if !subreaper_enabled() {
             return;
         }
         let Ok(entries) = fs::read_dir("/proc") else {
@@ -195,4 +195,8 @@ impl Cgroup {
         }
         ledger.reap();
     }
+}
+
+pub(crate) fn subreaper_enabled() -> bool {
+    SUBREAPER.load(Ordering::Acquire)
 }

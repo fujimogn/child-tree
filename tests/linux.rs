@@ -20,7 +20,7 @@ use std::{
 mod common;
 use common::{LIMIT, ROLE, after_marker, fixture, sleep_forever, wait_empty};
 
-use child_tree::{Backend, Escapes, FallbackReason, Options, TreeState, linux};
+use child_tree::{Backend, Escapes, FallbackReason, Options, linux};
 use rustix::process::{Pid, PidfdFlags, WaitId, WaitIdOptions, pidfd_open, waitid};
 
 /// Held by the tests that call `sweep_stale_cgroups`, so that one test's

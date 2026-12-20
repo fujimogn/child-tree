@@ -8,8 +8,10 @@ mod stale;
 
 pub(crate) use cgroup::Cgroup;
 pub(crate) use placement::{Placement, decide};
-pub(crate) use proc::{StatReader, group_members, group_zombies};
-pub(crate) use reap::{Ledger, Pending, SUBREAPER, drain_pending, enable_subreaper, push_pending};
+pub(crate) use proc::{StatReader, count_group, group_members, group_zombies, wait_leader};
+pub(crate) use reap::{
+    Ledger, Pending, drain_pending, enable_subreaper, push_pending, subreaper_enabled,
+};
 pub(crate) use stale::sweep_stale_cgroups;
 
 #[cfg(test)]
