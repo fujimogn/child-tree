@@ -5,20 +5,26 @@ use crate::linux::CgroupPolicy;
 
 #[test]
 fn ledger_keeps_a_member_when_proc_read_temporarily_fails() {
-    let mut child = Command::new("sleep").arg("5").spawn().unwrap();
-    let pid = i32::try_from(child.id()).unwrap();
-    let mut ledger = super::Ledger::default();
-    ledger.record([pid], 0);
-    ledger.reap_with(|pid_read| {
-        assert_eq!(pid_read, pid);
-        Err(super::Errno::MFILE.into())
-    });
-    let kept = !ledger.is_empty();
-    child.kill().unwrap();
-    child.wait().unwrap();
-    assert!(kept, "transient stat failure dropped the live member");
-    ledger.reap();
-    assert!(ledger.is_empty(), "the reaped member was not removed");
+    for error in [super::Errno::MFILE, super::Errno::NOENT, super::Errno::SRCH] {
+        let mut child = Command::new("cat")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = i32::try_from(child.id()).unwrap();
+        let mut ledger = super::Ledger::default();
+        ledger.record([pid], 0);
+        ledger.reap_with(|pid_read| {
+            assert_eq!(pid_read, pid);
+            Err(error.into())
+        });
+        let kept = !ledger.is_empty();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(kept, "{error:?} from proc dropped the live member");
+        ledger.reap();
+        assert!(ledger.is_empty(), "the reaped member was not removed");
+    }
 }
 
 #[test]
@@ -92,8 +98,13 @@ fn later_cleanup_reaps_an_orphan_after_a_temporary_read_error() {
         assert!(Instant::now() < until, "the fixture did not exit");
         thread::sleep(Duration::from_millis(1));
     }
-    ledger.reap_with(|_| Err(super::Errno::MFILE.into()));
-    assert!(!ledger.is_empty(), "a failed read discarded the zombie");
+    for error in [super::Errno::MFILE, super::Errno::NOENT] {
+        ledger.reap_with(|_| Err(error.into()));
+        assert!(
+            !ledger.is_empty(),
+            "{error:?} from proc discarded the zombie"
+        );
+    }
 
     ledger.reap();
     assert!(
