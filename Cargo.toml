@@ -32,6 +32,10 @@ tokio = ["dep:tokio", "child-tree-windows/tokio"]
 [lints.rust]
 unsafe_code = "forbid"
 
+[[example]]
+name = "tree_api"
+required-features = ["tokio"]
+
 [target."cfg(unix)".dependencies.rustix]
 default-features = false
 features = ["std", "process", "fs", "system", "event"]

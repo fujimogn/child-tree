@@ -33,6 +33,18 @@ jobs:
       - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
       - run: cargo test --workspace
       - run: cargo test --workspace --all-features
+      - name: Report child-tree code size
+        if: matrix.os == 'ubuntu-24.04'
+        env:
+          # renovate: datasource=crate depName=mono-watch
+          MONO_WATCH_VERSION: '0.2.1'
+          PREVIOUS_SHA: ${{ github.event.before }}
+        run: |
+          printf '## mono-watch\n\n' >> "$GITHUB_STEP_SUMMARY"
+          if ! timeout 60s bash .github/scripts/mono-watch.sh > "$RUNNER_TEMP/mono-watch-summary.md"; then
+            printf 'Report incomplete. See the job log.\n\n' >> "$GITHUB_STEP_SUMMARY"
+          fi
+          cat "$RUNNER_TEMP/mono-watch-summary.md" >> "$GITHUB_STEP_SUMMARY"
 
   # The cgroup scenarios, inside a service to which systemd delegates a cgroup.
   cgroup:
