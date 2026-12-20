@@ -37,8 +37,8 @@ fn main() -> io::Result<()> {
 }
 ```
 
-The returned `Child` still gives you pipes and an exit status. Dropping the
-`Tree` also starts cleanup if the function returns early.
+The returned `Child` still gives you pipes and an exit status. If your function
+returns early, the `Tree` starts stopping the remaining processes when it is dropped.
 In this example, pressing Enter prints `Server stopped.` and frees the port.
 
 <a id="quick-start"></a>
@@ -46,14 +46,18 @@ In this example, pressing Enter prints `Server stopped.` and frees the port.
 ## Quick start
 
 ```sh
-cargo add child-tree@0.2
-cargo add child-tree@0.2 --features tokio
+cargo add child-tree@0.2                  # std
+cargo add child-tree@0.2 --features tokio  # with tokio::process
 ```
 
 Use `child_tree::spawn` for std commands, or `child_tree::tokio::spawn` for Tokio.
 Keep both values it returns.
 
 ## How it works
+
+On Windows, child-tree uses a Job Object. On Linux it uses a cgroup when
+delegation is available. Otherwise, Linux and macOS use a process group.
+See which backend was chosen with `tree.containment()`.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/fujimogn/child-tree/HEAD/docs/assets/flow-dark.svg">
