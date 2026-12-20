@@ -146,11 +146,15 @@ struct Own {
     name: String,
 }
 
-/// [`read_own`], read once per process. A process that is moved to another
-/// cgroup after its first spawn keeps using the first answer.
+/// The first successful [`read_own`] result. A process that is moved to
+/// another cgroup after its first spawn keeps using the first answer.
 fn own() -> Result<&'static Own, FallbackReason> {
-    static OWN: OnceLock<Result<Own, FallbackReason>> = OnceLock::new();
-    OWN.get_or_init(read_own).as_ref().map_err(|&reason| reason)
+    static OWN: OnceLock<Own> = OnceLock::new();
+    if let Some(own) = OWN.get() {
+        return Ok(own);
+    }
+    let own = read_own()?;
+    Ok(OWN.get_or_init(|| own))
 }
 
 /// Whether this process's cgroup or an ancestor is marked delegated, read
@@ -201,7 +205,7 @@ fn delegated(directory: &Path) -> bool {
 }
 
 /// This process's start time, part of every cgroup name it creates.
-fn self_start() -> u64 {
+fn self_start() -> Option<u64> {
     static START: StartCache = StartCache::new();
     start_for(&START, getpid().as_raw_nonzero().get())
 }
@@ -228,15 +232,15 @@ impl StartCache {
 /// exec inherits the cache; its PID differs, so it reads its own. Threads
 /// that race all read and store the same value for the same PID, so reading
 /// again any number of times gives the same result.
-fn start_for(cache: &StartCache, pid: i32) -> u64 {
+fn start_for(cache: &StartCache, pid: i32) -> Option<u64> {
     let key = u64::from(pid.unsigned_abs());
     if cache.pid.load(Ordering::Acquire) == key {
-        return cache.start.load(Ordering::Relaxed);
+        return Some(cache.start.load(Ordering::Relaxed));
     }
-    let start = stat(pid).map_or(0, |stat| stat.start);
+    let start = stat(pid)?.start;
     cache.start.store(start, Ordering::Release);
     cache.pid.store(key, Ordering::Release);
-    start
+    Some(start)
 }
 
 /// Decide where a new tree's cgroup goes. `Ok(Err(reason))` falls back to the
@@ -284,10 +288,16 @@ pub(crate) fn decide(policy: &CgroupPolicy) -> io::Result<Result<Cgroup, Fallbac
             }
         }
     }
+    let Some(start) = self_start() else {
+        let error = io::Error::other("cannot read this process's start time");
+        return match policy {
+            CgroupPolicy::Delegated(_) => Err(error),
+            _ => Ok(Err(FallbackReason::CreateFailed(error.kind()))),
+        };
+    };
     let leaf = format!(
-        "{PREFIX}{}-{}-{}",
+        "{PREFIX}{}-{start}-{}",
         getpid().as_raw_nonzero(),
-        self_start(),
         SEQUENCE.fetch_add(1, Ordering::Relaxed)
     );
     let path = own.path.join(&leaf);
@@ -774,7 +784,10 @@ pub(crate) fn sweep_stale_cgroups() -> io::Result<usize> {
     let Ok(own) = own() else {
         return Ok(0);
     };
-    let me = (getpid().as_raw_nonzero().get(), self_start());
+    let Some(start) = self_start() else {
+        return Ok(0);
+    };
+    let me = (getpid().as_raw_nonzero().get(), start);
     let mut stale = 0;
     for entry in fs::read_dir(&own.path)?.flatten() {
         let Some((pid, start)) = parse_name(&entry.file_name()) else {
@@ -816,6 +829,13 @@ mod tests {
     use super::{STAT_READS, decide, parse_name, start_for, stat};
     use crate::linux::CgroupPolicy;
 
+    #[test]
+    fn a_failed_start_read_is_not_cached() {
+        let cache = super::StartCache::new();
+        assert_eq!(start_for(&cache, i32::MAX), None);
+        assert_eq!(cache.pid.load(std::sync::atomic::Ordering::Relaxed), 0);
+    }
+
     /// A process forked without exec after its parent spawned a tree reads
     /// its own start time, so the cgroups it names are not taken for a dead
     /// owner's.
@@ -838,7 +858,7 @@ mod tests {
         let read = start_for(&cache, pid);
         other.kill().unwrap();
         other.wait().unwrap();
-        assert_eq!(read, expected);
+        assert_eq!(read, Some(expected));
     }
 
     /// Moving a child into its cgroup looks only at the processes that can
