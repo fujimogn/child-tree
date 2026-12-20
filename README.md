@@ -3,6 +3,8 @@
 <h1>child-tree</h1>
 
 [![Latest release](https://img.shields.io/github/v/release/fujimogn/child-tree?logo=github&color=brightgreen)](https://github.com/fujimogn/child-tree/releases/latest)
+[![crates.io](https://img.shields.io/crates/v/child-tree)](https://crates.io/crates/child-tree)
+[![docs.rs](https://docs.rs/child-tree/badge.svg)](https://docs.rs/child-tree)
 [![MSRV 1.88](https://img.shields.io/badge/MSRV-1.88-orange?logo=rust)](./Cargo.toml)
 [![Platform: Linux, macOS and Windows](https://img.shields.io/badge/Platform-Linux_%7C_macOS_%7C_Windows-blue)](#what-each-os-guarantees)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/License-MIT_OR_Apache--2.0-green)](./LICENSE-MIT)
@@ -17,7 +19,7 @@ covers Windows, Linux and macOS, with `std::process` and `tokio::process`.
 
 child-tree is pre-1.0. Version 0.2 settles the public API and is the first
 release on crates.io; [CHANGELOG.md](CHANGELOG.md) lists what changed from
-0.1, and the [0.2.0 release notes](docs/release/v0-2-0.md) show how to move
+0.1, and the [0.2.0 release notes](https://github.com/fujimogn/child-tree/blob/v0.2.0/docs/release/v0-2-0.md) show how to move
 code over. Formerly published as proctree on GitHub. [Quick start](#quick-start)
 adds it to a project.
 
@@ -36,7 +38,7 @@ reach the grandchildren too.
 
 </picture>
 
-In the [0.2.0 tests](docs/release/v0-2-0.md#verification) on Windows, Linux
+In the [0.2.0 tests](https://github.com/fujimogn/child-tree/blob/v0.2.0/docs/release/v0-2-0.md#verification) on Windows, Linux
 and macOS, grandchildren were stopped, and descendants that left the process
 group were stopped or reported as the table below says for each OS.
 
@@ -98,7 +100,7 @@ fn main() -> std::io::Result<()> {
 On Linux with a cgroup, `spawn` looks only at the processes in your cgroup and
 the tree's. With 4,555 processes on the machine, 200 spawns and closes ran
 99.6% fewer instructions than in 0.1.0, and the cost no longer grows with the
-number of processes ([0.1.1 release notes](docs/release/v0-1-1.md#performance)).
+number of processes ([0.1.1 release notes](https://github.com/fujimogn/child-tree/blob/v0.2.0/docs/release/v0-1-1.md#performance)).
 
 <a id="quick-start"></a>
 
@@ -269,7 +271,7 @@ the runs differ, both are shown.
   snapshot of every thread in the system to resume the suspended child, about
   16 times std's; 0.1.1 walks only the child's threads, and the p50 of
   `spawn` fell from 21.6 ms to 1.64 ms, measured phase by phase in
-  [docs/measurements/windows-spawn.md](docs/measurements/windows-spawn.md).
+[the Windows spawn measurements](https://github.com/fujimogn/child-tree/blob/v0.2.0/docs/measurements/windows-spawn.md).
 - On Linux with a cgroup, `spawn` looks for early forks only among the
   processes in your cgroup and the tree's, so its cost no longer grows with
   the number of processes on the machine. Up to 0.1.0 it scanned all of
@@ -286,10 +288,10 @@ the runs differ, both are shown.
   </picture>
 
   The record is in
-  [docs/measurements/linux-cgroup-spawn.md](docs/measurements/linux-cgroup-spawn.md).
+[the Linux cgroup spawn measurements](https://github.com/fujimogn/child-tree/blob/v0.2.0/docs/measurements/linux-cgroup-spawn.md).
 - `close` includes waiting for the child to exit. On macOS and Windows it
   wakes when the child exits, as with a pidfd on Linux; the
-  [0.2.0 release notes](docs/release/v0-2-0.md#performance) compare it with
+[0.2.0 release notes](https://github.com/fujimogn/child-tree/blob/v0.2.0/docs/release/v0-2-0.md#performance) compare it with
   0.1.1.
 
 Conditions for the table: Linux 7.3 x86_64 VM with 32 vCPU, Apple M5 Pro on

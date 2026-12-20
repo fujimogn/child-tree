@@ -1,5 +1,8 @@
 # child-tree-macos
 
+[![crates.io](https://img.shields.io/crates/v/child-tree-macos)](https://crates.io/crates/child-tree-macos)
+[![docs.rs](https://docs.rs/child-tree-macos/badge.svg)](https://docs.rs/child-tree-macos)
+
 Read-only macOS process observations behind safe functions, each one system
 call. It ships with [child-tree](https://github.com/fujimogn/child-tree) but
 does not depend on it. child-tree uses it on macOS to count the members of a

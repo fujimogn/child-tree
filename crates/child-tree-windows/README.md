@@ -1,5 +1,8 @@
 # child-tree-windows
 
+[![crates.io](https://img.shields.io/crates/v/child-tree-windows)](https://crates.io/crates/child-tree-windows)
+[![docs.rs](https://docs.rs/child-tree-windows/badge.svg)](https://docs.rs/child-tree-windows)
+
 A safe wrapper over a Windows Job Object that holds a child process and its
 descendants. It is the Windows backend of
 [child-tree](https://github.com/fujimogn/child-tree) and can be used on its
@@ -9,6 +12,8 @@ own.
   when its handle closes, including when the owner dies.
 - Spawn the child with `SPAWN_FLAGS` (suspended), then `Job::adopt` puts it in
   the job and resumes it, so no descendant can start outside the job.
+- `Job::adopt_handle` accepts a borrowed process handle and returns a
+  duplicate that keeps the process ID from being reused.
 - `Job::set_kill_on_close(false)` lets the processes outlive the job's
   handle, so that dropping the job leaves them running.
 - `Job::terminate`, `Job::counts` and `Job::contains` stop and inspect the

@@ -2,8 +2,8 @@
 categories = ["os", "os::unix-apis", "os::windows-apis", "asynchronous"]
 description = "Own a child process and its descendants with one API on Windows, Linux and macOS"
 edition = "2024"
-# Reads the OS crates through the workspace; see the file.
-exclude = ["tests/unsafe_scope.rs"]
+# The scope test reads the workspace. Documentation and CI live in the repo.
+exclude = ["/tests/unsafe_scope.rs", "/docs/", "/.github/"]
 keywords = ["process", "child", "kill", "job-object", "cgroup"]
 license = "MIT OR Apache-2.0"
 name = "child-tree"
@@ -11,6 +11,9 @@ readme = "README.md"
 repository = "https://github.com/fujimogn/child-tree"
 rust-version = "1.88"
 version = "0.2.0"
+
+[package.metadata.docs.rs]
+all-features = true
 
 [dependencies.tokio]
 default-features = false
