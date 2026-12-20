@@ -10,9 +10,7 @@
 
 use std::{
     io, mem,
-    os::windows::io::{
-        AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle, RawHandle,
-    },
+    os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle},
     ptr,
     time::Duration,
 };
@@ -39,7 +37,7 @@ use windows_sys::Win32::{
 
 // `NtGetNextThread` walks the threads of one process. windows-sys 0.101
 // declares it neither under Win32 nor under Wdk, so it is declared here, next
-// to its only caller `adopt_raw`. `raw-dylib` links ntdll without an
+// for use by `next_thread`. `raw-dylib` links ntdll without an
 // import library. Verified on MSVC; the GNU targets need `dlltool` for
 // `raw-dylib` and are not verified. On 32-bit x86 the name is imported
 // undecorated, as ntdll exports it; that target is not verified either.
@@ -218,8 +216,7 @@ impl Job {
     /// Walking them needs `PROCESS_QUERY_INFORMATION` on the process handle,
     /// which the handles of std and tokio children have.
     pub fn adopt(&self, child: &impl AsHandle) -> Result<(), AdoptError> {
-        self.adopt_raw(child.as_handle().as_raw_handle(), false)
-            .map(|_| ())
+        self.adopt_process(child.as_handle())
     }
 
     /// Adopt a suspended child process by its borrowed handle and return
@@ -229,8 +226,9 @@ impl Job {
     /// The duplicate keeps the process ID from being reused and can be
     /// passed to [`wait_exit`].
     pub fn adopt_handle(&self, process: BorrowedHandle<'_>) -> Result<OwnedHandle, AdoptError> {
-        self.adopt_raw(process.as_raw_handle(), true)?
-            .ok_or(AdoptError::HandleUnavailable)
+        let held = process.try_clone_to_owned().map_err(AdoptError::Hold)?;
+        self.adopt_process(process)?;
+        Ok(held)
     }
 
     /// [`Job::adopt`] for a tokio child. A child that tokio has already
@@ -244,75 +242,25 @@ impl Job {
         &self,
         child: &tokio::process::Child,
     ) -> Result<OwnedHandle, AdoptError> {
-        // While `child` is borrowed it cannot be reaped, so the handle stays
-        // open for the whole call.
-        let process = child.raw_handle().ok_or(AdoptError::HandleUnavailable)?;
-        self.adopt_raw(process, true)?
-            .ok_or(AdoptError::HandleUnavailable)
+        let process = tokio_process_handle(child).ok_or(AdoptError::HandleUnavailable)?;
+        self.adopt_handle(process)
     }
 
-    /// `process` must be a process handle that stays open for the whole call:
-    /// the public entries pass a borrow of a process handle. With `hold`, a
-    /// duplicate of it is returned.
+    fn adopt_process(&self, process: BorrowedHandle<'_>) -> Result<(), AdoptError> {
+        self.assign_process(process)?;
+        let thread = only_thread(process)?;
+        resume_thread(thread.as_handle())
+    }
+
     #[allow(unsafe_code)]
-    fn adopt_raw(&self, process: RawHandle, hold: bool) -> Result<Option<OwnedHandle>, AdoptError> {
-        // SAFETY: each caller's process handle borrow lasts through this call,
-        // so Windows cannot free or reuse the handle even if the process exits.
-        // Each thread handle `NtGetNextThread` returns on success is owned
-        // exactly once, and the cursor stays open until the next call returns.
-        unsafe {
-            let held = if hold {
-                Some(
-                    BorrowedHandle::borrow_raw(process)
-                        .try_clone_to_owned()
-                        .map_err(AdoptError::Hold)?,
-                )
-            } else {
-                None
-            };
-            if AssignProcessToJobObject(self.handle.as_raw_handle(), process) == 0 {
-                return Err(AdoptError::Assign(io::Error::last_os_error()));
-            }
-            // Walk every thread of the child: keep the first, count the rest.
-            let mut first: Option<OwnedHandle> = None;
-            let mut cursor: Option<OwnedHandle> = None;
-            let mut threads = 0_usize;
-            loop {
-                let from = cursor
-                    .as_ref()
-                    .or(first.as_ref())
-                    .map_or(ptr::null_mut(), AsRawHandle::as_raw_handle);
-                let mut next: HANDLE = ptr::null_mut();
-                let status =
-                    NtGetNextThread(process, from, THREAD_SUSPEND_RESUME, 0, 0, &raw mut next);
-                if status == STATUS_NO_MORE_ENTRIES {
-                    break;
-                }
-                if status < 0 {
-                    return Err(AdoptError::ThreadEnumeration(io::Error::other(format!(
-                        "NtGetNextThread failed with NTSTATUS {status:#010x}"
-                    ))));
-                }
-                let next = OwnedHandle::from_raw_handle(next);
-                threads += 1;
-                if first.is_none() {
-                    first = Some(next);
-                } else {
-                    cursor = Some(next);
-                }
-            }
-            let (1, Some(thread)) = (threads, first) else {
-                return Err(AdoptError::ThreadCount(threads));
-            };
-            let previous = ResumeThread(thread.as_raw_handle());
-            if previous == u32::MAX {
-                return Err(AdoptError::Resume(io::Error::last_os_error()));
-            }
-            if previous != 1 {
-                return Err(AdoptError::NotSuspended(previous));
-            }
-            Ok(held)
+    fn assign_process(&self, process: BorrowedHandle<'_>) -> Result<(), AdoptError> {
+        // SAFETY: both handles stay open for the call.
+        if unsafe { AssignProcessToJobObject(self.handle.as_raw_handle(), process.as_raw_handle()) }
+            == 0
+        {
+            return Err(AdoptError::Assign(io::Error::last_os_error()));
         }
+        Ok(())
     }
 
     /// Terminate every process in the job with `exit_code`.
@@ -359,31 +307,105 @@ impl Job {
 
     /// Report whether `child` belongs to this job (or to a job nested in it).
     pub fn contains(&self, child: &impl AsHandle) -> io::Result<bool> {
-        self.contains_raw(child.as_handle().as_raw_handle())
+        self.contains_handle(child.as_handle())
     }
 
     /// [`Job::contains`] for a tokio child. A reaped child is `InvalidInput`.
     #[cfg(feature = "tokio")]
     pub fn contains_tokio_child(&self, child: &tokio::process::Child) -> io::Result<bool> {
-        let process = child.raw_handle().ok_or_else(|| {
+        let process = tokio_process_handle(child).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "child process handle is unavailable (already reaped)",
             )
         })?;
-        self.contains_raw(process)
+        self.contains_handle(process)
     }
 
-    /// `process` must stay open for the whole call, as for `adopt_raw`.
     #[allow(unsafe_code)]
-    fn contains_raw(&self, process: RawHandle) -> io::Result<bool> {
+    fn contains_handle(&self, process: BorrowedHandle<'_>) -> io::Result<bool> {
         let mut result = 0;
-        // SAFETY: `process` is borrowed from a live child, the job handle is owned by
-        // `self`, and `result` is a writable BOOL.
-        if unsafe { IsProcessInJob(process, self.handle.as_raw_handle(), &raw mut result) } == 0 {
+        // SAFETY: both handles stay open for the call and result is writable.
+        if unsafe {
+            IsProcessInJob(
+                process.as_raw_handle(),
+                self.handle.as_raw_handle(),
+                &raw mut result,
+            )
+        } == 0
+        {
             return Err(io::Error::last_os_error());
         }
         Ok(result != 0)
+    }
+}
+
+#[cfg(feature = "tokio")]
+#[allow(unsafe_code)]
+fn tokio_process_handle(child: &tokio::process::Child) -> Option<BorrowedHandle<'_>> {
+    let raw = child.raw_handle()?;
+    // SAFETY: the borrow of Child lasts through use of its handle, so it
+    // cannot be dropped or reaped during that time.
+    Some(unsafe { BorrowedHandle::borrow_raw(raw) })
+}
+
+fn only_thread(process: BorrowedHandle<'_>) -> Result<OwnedHandle, AdoptError> {
+    let mut first: Option<OwnedHandle> = None;
+    let mut cursor: Option<OwnedHandle> = None;
+    let mut threads = 0;
+    while let Some(next) = next_thread(process, cursor.as_ref().or(first.as_ref()))? {
+        threads += 1;
+        if first.is_none() {
+            first = Some(next);
+        } else {
+            cursor = Some(next);
+        }
+    }
+    match (threads, first) {
+        (1, Some(thread)) => Ok(thread),
+        _ => Err(AdoptError::ThreadCount(threads)),
+    }
+}
+
+#[allow(unsafe_code)]
+fn next_thread(
+    process: BorrowedHandle<'_>,
+    after: Option<&OwnedHandle>,
+) -> Result<Option<OwnedHandle>, AdoptError> {
+    let from = after.map_or(ptr::null_mut(), AsRawHandle::as_raw_handle);
+    let mut next: HANDLE = ptr::null_mut();
+    // SAFETY: process and the optional starting thread remain open; next
+    // is writable and receives a newly owned handle on success.
+    let status = unsafe {
+        NtGetNextThread(
+            process.as_raw_handle(),
+            from,
+            THREAD_SUSPEND_RESUME,
+            0,
+            0,
+            &raw mut next,
+        )
+    };
+    if status == STATUS_NO_MORE_ENTRIES {
+        return Ok(None);
+    }
+    if status < 0 {
+        return Err(AdoptError::ThreadEnumeration(io::Error::other(format!(
+            "NtGetNextThread failed with NTSTATUS {status:#010x}"
+        ))));
+    }
+    // SAFETY: this is the new handle returned by the successful call above.
+    Ok(Some(unsafe { OwnedHandle::from_raw_handle(next) }))
+}
+
+#[allow(unsafe_code)]
+fn resume_thread(thread: BorrowedHandle<'_>) -> Result<(), AdoptError> {
+    // SAFETY: the thread's handle remains open for the call.
+    let previous = unsafe { ResumeThread(thread.as_raw_handle()) };
+    match previous {
+        1 => Ok(()),
+        u32::MAX => Err(AdoptError::Resume(io::Error::last_os_error())),
+        count => Err(AdoptError::NotSuspended(count)),
     }
 }
 
@@ -392,12 +414,11 @@ impl Job {
 /// `false` when `limit` runs out first. The limit is rounded up to whole
 /// milliseconds; a limit of about 49 days or more waits without one.
 pub fn wait_exit(process: &impl AsHandle, limit: Duration) -> io::Result<bool> {
-    wait_raw(process.as_handle().as_raw_handle(), limit)
+    wait_handle(process.as_handle(), limit)
 }
 
-/// `process` must stay open for the whole call, as for `adopt_raw`.
 #[allow(unsafe_code)]
-fn wait_raw(process: RawHandle, limit: Duration) -> io::Result<bool> {
+fn wait_handle(process: BorrowedHandle<'_>, limit: Duration) -> io::Result<bool> {
     let millis = limit
         .as_nanos()
         .div_ceil(1_000_000)
@@ -405,7 +426,7 @@ fn wait_raw(process: RawHandle, limit: Duration) -> io::Result<bool> {
         .unwrap_or(INFINITE);
     // SAFETY: `process` is borrowed from a live handle for the whole call and
     // is only waited on.
-    match unsafe { WaitForSingleObject(process, millis) } {
+    match unsafe { WaitForSingleObject(process.as_raw_handle(), millis) } {
         WAIT_OBJECT_0 => Ok(true),
         WAIT_TIMEOUT => Ok(false),
         WAIT_FAILED => Err(io::Error::last_os_error()),
