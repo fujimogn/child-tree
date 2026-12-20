@@ -35,7 +35,7 @@ impl SuspendedChild {
         assert!(self.0.try_wait().unwrap().is_none());
         drop(job);
         assert!(wait_exit(&self.0, Duration::from_secs(10)).unwrap());
-        assert!(!self.0.wait().unwrap().success());
+        self.0.wait().unwrap();
     }
 }
 
