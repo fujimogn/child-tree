@@ -442,7 +442,7 @@ impl Tree {
 fn signal_state(
     result: rustix::io::Result<()>,
     group_zombies: impl FnOnce() -> Option<bool>,
-    _test_group: impl FnOnce() -> rustix::io::Result<()>,
+    test_group: impl FnOnce() -> rustix::io::Result<()>,
 ) -> io::Result<Option<TreeState>> {
     use rustix::io::Errno;
 
@@ -452,6 +452,10 @@ fn signal_state(
         // macOS refuses a signal to a group of zombies: nothing is left
         // to stop, but the leader may still need to be reaped.
         Err(Errno::PERM) if group_zombies() == Some(true) => Ok(None),
+        // The last member may have been reaped before the listing.
+        Err(Errno::PERM) if cfg!(target_os = "macos") && test_group() == Err(Errno::SRCH) => {
+            Ok(Some(TreeState::Empty))
+        }
         Err(error) => Err(error.into()),
     }
 }
