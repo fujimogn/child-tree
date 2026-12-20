@@ -511,15 +511,7 @@ impl Tree {
             let Some(wait) = pause(&mut poll, deadline.get()) else {
                 return Ok(None);
             };
-            // Where the leader can be watched, wake when it exits; the
-            // backoff is the fallback. The leader is not reaped yet, so its
-            // PID cannot be another process's.
-            let left = deadline.get().map_or(Duration::MAX, |deadline| {
-                deadline.saturating_duration_since(Instant::now())
-            });
-            if !self.inner.wait_leader(child, left) {
-                thread::sleep(wait);
-            }
+            self.wait_for_leader(child, deadline.get(), wait)?;
         }
     }
 
@@ -535,8 +527,16 @@ impl Tree {
 
     fn settle(&mut self, child: &mut Child, mut deadline: Deadline) -> io::Result<TreeState> {
         let mut poll = Poll::new();
+        // Watch the leader first. Once reaped, only the other group members
+        // can still keep the tree alive, so poll the group's state.
+        while child.try_wait()?.is_none() {
+            let Some(wait) = pause(&mut poll, deadline.get()) else {
+                return Ok(TreeState::Running);
+            };
+            self.wait_for_leader(child, deadline.get(), wait)?;
+        }
         loop {
-            let state = self.state_of(child)?;
+            let state = self.inner.state()?;
             if state.is_settled() {
                 return Ok(state);
             }
@@ -545,6 +545,31 @@ impl Tree {
                 None => return Ok(state),
             }
         }
+    }
+
+    fn wait_for_leader(
+        &self,
+        child: &mut Child,
+        deadline: Option<Instant>,
+        fallback: Duration,
+    ) -> io::Result<()> {
+        // The caller has checked that the child is still unreaped. Its PID
+        // therefore identifies it throughout the OS wait.
+        let left = deadline.map_or(Duration::MAX, |at| {
+            at.saturating_duration_since(Instant::now())
+        });
+        if self.inner.wait_leader(child, left) && child.try_wait()?.is_some() {
+            return Ok(());
+        }
+        // A wait can finish before the child can be reaped. Back off if it
+        // did, or if there was no OS wait implementation.
+        let wait = deadline.map_or(fallback, |at| {
+            fallback.min(at.saturating_duration_since(Instant::now()))
+        });
+        if !wait.is_zero() {
+            thread::sleep(wait);
+        }
+        Ok(())
     }
 
     /// Stop the tree in steps: [`Tree::request_stop`], [`Tree::wait_empty`]
@@ -592,16 +617,7 @@ impl Tree {
     pub fn close(mut self, child: &mut Child) -> io::Result<()> {
         self.check_leader(Some(child.id()))?;
         self.kill()?;
-        let mut deadline = Deadline::after(self.drain_limit.get());
-        // The leader usually goes last of the killed tree's first steps;
-        // wake when it exits instead of at the next backoff step.
-        // Only an unreaped leader is watched, so its PID cannot be another
-        // process's by now.
-        if child.try_wait()?.is_none() {
-            // Start the clock before waiting, so the wait counts toward it.
-            deadline.get();
-            self.inner.wait_leader(child, self.drain_limit.get());
-        }
+        let deadline = Deadline::after(self.drain_limit.get());
         if self.settle(child, deadline)? == TreeState::Running {
             return Err(drain_timeout());
         }

@@ -39,6 +39,14 @@ impl Tree {
     /// Wait up to `limit` for the leader to exit, waking as soon as it does.
     /// The caller has checked that the leader is not reaped yet.
     pub(crate) fn wait_leader(&self, leader: &Child, limit: std::time::Duration) -> bool {
+        // Win32 reserves u32::MAX milliseconds for an infinite wait. Keep
+        // each finite wait below it and let the caller recheck its deadline.
+        const MAX_FINITE: Duration = Duration::from_millis(u32::MAX as u64 - 1);
+        let limit = if limit == Duration::MAX {
+            limit
+        } else {
+            limit.min(MAX_FINITE)
+        };
         child_tree_windows::wait_exit(leader, limit).is_ok()
     }
 }
