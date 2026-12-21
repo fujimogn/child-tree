@@ -5,7 +5,7 @@
 //! pipe open, so EOF on that pipe means every inheriting process is gone.
 
 use std::{
-    io::{self, Read},
+    io::{self, BufRead, BufReader, Read, Write},
     process::{Child, Command, Stdio},
     sync::mpsc,
     thread,
@@ -73,19 +73,36 @@ fn fixture_role() {
             }
             sleep_forever()
         }
-        // Hold a tree of a sleeper, then detach or drop it and exit. The
-        // sleeper's stdout is not inherited, so the test's pipe closes.
-        "detacher" | "dropper" => {
-            let mut sleeper = fixture("sleeper");
-            sleeper.stdout(Stdio::null());
-            let (child, tree) = child_tree::spawn(&mut sleeper).unwrap();
-            let pid = child.id();
-            if role == "detacher" {
-                tree.detach().unwrap();
-                println!("detached {pid}");
+        // Answer only when the test sends a request after the owner has exited.
+        "detach_responder" | "detach_silent" => {
+            let mut input = io::stdin().lock();
+            let mut request = [0];
+            if input.read_exact(&mut request).is_ok()
+                && request == *b"?"
+                && role == "detach_responder"
+            {
+                println!("detach-reply");
+            }
+            io::copy(&mut input, &mut io::sink()).unwrap();
+        }
+        "detacher" | "silent_detacher" | "dropper" => {
+            let mut grandchild = match role.as_str() {
+                "detacher" => fixture("detach_responder"),
+                "silent_detacher" => fixture("detach_silent"),
+                _ => fixture("sleeper"),
+            };
+            if role == "dropper" {
+                grandchild.stdout(Stdio::null());
             } else {
+                grandchild.stdin(Stdio::inherit()).stdout(Stdio::inherit());
+            }
+            let (child, tree) = child_tree::spawn(&mut grandchild).unwrap();
+            let pid = child.id();
+            if role == "dropper" {
                 drop(tree);
                 println!("dropped {pid}");
+            } else {
+                tree.detach().unwrap();
             }
             std::process::exit(0)
         }
@@ -489,18 +506,55 @@ fn wait_timeout_returns_none_at_the_limit() {
 /// held the tree exits: the fixture holds a tree, detaches it, and exits.
 #[test]
 fn detach_leaves_the_rest_running_after_the_owner_exits() {
-    let (mut owner, mut owner_tree) = child_tree::spawn(&mut fixture("detacher")).unwrap();
-    let (line, _eof) = after_marker(owner.stdout.take().unwrap(), "detached");
-    let grandchild: u32 = line.trim_start_matches("detached ").parse().unwrap();
-    assert!(owner.wait().unwrap().success());
-    // A killed grandchild would be a zombie until init reaps it; give that a
-    // moment, so that only a running grandchild counts as alive.
-    thread::sleep(Duration::from_millis(500));
-    // The grandchild left the owner's tree with its own: stop it by PID.
-    let alive = process_alive(grandchild);
-    kill_pid(grandchild);
+    assert_eq!(detached_grandchild_reply("detacher", LIMIT), Ok(()));
+}
+
+#[test]
+fn detached_grandchild_that_does_not_reply_reaches_the_deadline() {
+    assert_eq!(
+        detached_grandchild_reply("silent_detacher", Duration::from_millis(30)),
+        Err(mpsc::RecvTimeoutError::Timeout)
+    );
+}
+
+fn detached_grandchild_reply(
+    role: &str,
+    reply_window: Duration,
+) -> Result<(), mpsc::RecvTimeoutError> {
+    let until = Instant::now() + LIMIT;
+    let mut command = fixture(role);
+    command.stdin(Stdio::piped());
+    let (mut owner, mut owner_tree) = child_tree::spawn(&mut command).unwrap();
+    let mut input = owner.stdin.take().unwrap();
+    let output = owner.stdout.take().unwrap();
+    let (sender, replies) = mpsc::channel();
+    let reader = thread::spawn(move || {
+        for line in BufReader::new(output).lines().map_while(Result::ok) {
+            if line.ends_with("detach-reply") {
+                let _ = sender.send(());
+            }
+        }
+    });
+
+    assert!(
+        owner_tree
+            .wait_timeout(&mut owner, until.saturating_duration_since(Instant::now()))
+            .unwrap()
+            .is_some_and(|status| status.success()),
+        "the owner did not detach and exit"
+    );
+    let reply_deadline = until.min(Instant::now() + reply_window);
+    input.write_all(b"?").unwrap();
+    let reply = replies.recv_timeout(reply_deadline.saturating_duration_since(Instant::now()));
+    drop(input);
+    assert_eq!(
+        replies.recv_timeout(until.saturating_duration_since(Instant::now())),
+        Err(mpsc::RecvTimeoutError::Disconnected),
+        "the detached fixture did not close stdout after stdin closed"
+    );
+    reader.join().unwrap();
     owner_tree.kill().unwrap();
-    assert!(alive, "the detached tree was stopped when its owner exited");
+    reply
 }
 
 /// Dropping a tree, unlike detaching it, kills what is left.
@@ -534,12 +588,6 @@ fn process_alive(pid: u32) -> bool {
     // A zombie still answers; the grandchild's parent has exited, so init
     // reaps it at once.
     rustix::process::test_kill_process(pid).is_ok()
-}
-
-#[cfg(unix)]
-fn kill_pid(pid: u32) {
-    let pid = rustix::process::Pid::from_raw(i32::try_from(pid).unwrap()).unwrap();
-    let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
 }
 
 /// With `windows_ctrl_break`, `request_stop` sends Ctrl+Break to the
