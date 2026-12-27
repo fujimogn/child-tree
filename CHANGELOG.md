@@ -8,6 +8,17 @@ three crates are released together with the same version.
 
 ## [Unreleased]
 
+### Fixed
+
+- Include the MIT and Apache-2.0 license texts in both platform crate archives
+  and verify them during packaging checks.
+
+### Changed
+
+- Refresh the Tokio, rustix and proc-macro2 lockfile versions. Run CI on the
+  installed stable Rust toolchain and keep the Rust 1.88 compatibility check.
+- Update the mono-watch code-size reporter to 0.3.1.
+
 ## [0.2.5] - 2026-12-20
 
 ### Fixed

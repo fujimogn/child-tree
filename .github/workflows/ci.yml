@@ -14,6 +14,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
+  RUSTUP_TOOLCHAIN: stable
   CARGO_TERM_COLOR: always
   RUSTFLAGS: -D warnings
 
@@ -37,7 +38,7 @@ jobs:
         if: matrix.os == 'ubuntu-24.04'
         env:
           # renovate: datasource=crate depName=mono-watch
-          MONO_WATCH_VERSION: '0.2.1'
+          MONO_WATCH_VERSION: '0.3.1'
           PREVIOUS_SHA: ${{ github.event.before }}
         run: |
           printf '## mono-watch\n\n' >> "$GITHUB_STEP_SUMMARY"
@@ -105,7 +106,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: rustup toolchain install 1.88 --profile minimal
-      - run: cargo +1.88 check --workspace --all-features
+      - run: cargo +1.88 check --workspace --locked --all-features
 
   package:
     if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository
