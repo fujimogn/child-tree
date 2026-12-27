@@ -8,6 +8,8 @@ three crates are released together with the same version.
 
 ## [Unreleased]
 
+## [0.2.6] - 2026-12-27
+
 ### Fixed
 
 - Include the MIT and Apache-2.0 license texts in both platform crate archives
@@ -18,6 +20,11 @@ three crates are released together with the same version.
 - Refresh the Tokio, rustix and proc-macro2 lockfile versions. Run CI on the
   installed stable Rust toolchain and keep the Rust 1.88 compatibility check.
 - Update the mono-watch code-size reporter to 0.3.1.
+
+### Tests
+
+- Verify that a grandchild can reply after its owner detaches and exits. Check
+  that a silent grandchild reaches the test deadline.
 
 ## [0.2.5] - 2026-12-20
 
@@ -196,7 +203,8 @@ The first release on crates.io. It breaks the 0.1 API; the
 
 First public version, published on GitHub as proctree.
 
-[Unreleased]: https://github.com/fujimogn/child-tree/compare/v0.2.5...HEAD
+[Unreleased]: https://github.com/fujimogn/child-tree/compare/v0.2.6...HEAD
+[0.2.6]: https://github.com/fujimogn/child-tree/compare/v0.2.5...v0.2.6
 [0.2.5]: https://github.com/fujimogn/child-tree/compare/v0.2.4...v0.2.5
 [0.2.4]: https://github.com/fujimogn/child-tree/compare/v0.2.3...v0.2.4
 [0.2.3]: https://github.com/fujimogn/child-tree/compare/v0.2.2...v0.2.3
