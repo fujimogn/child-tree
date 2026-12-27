@@ -91,6 +91,7 @@ jobs:
           sudo systemd-run --quiet --pipe --wait --collect
           -p Delegate=yes -p User="$(id -un)" -p Group="$(id -gn)"
           --setenv=PATH="$PATH" --setenv=HOME="$HOME" --setenv=CHILD_TREE_TEST_CGROUP=1
+          --setenv=RUSTUP_TOOLCHAIN="$RUSTUP_TOOLCHAIN"
           --setenv=CARGO_TERM_COLOR=always --setenv=RUSTFLAGS="$RUSTFLAGS"
           --working-directory="$PWD"
           "$(command -v cargo)" test --workspace --all-features -- --include-ignored
