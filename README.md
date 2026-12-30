@@ -100,6 +100,10 @@ Check `tree.containment()` to see which backend and guarantees you have.
 | Your program crashes | The Job stops its members. | Members may remain. Call `linux::sweep_stale_cgroups()` on restart. | Members may remain. |
 | Polite stop | Opt-in Ctrl+Break for the child's console group. | SIGTERM to members and the group. | SIGTERM to the group. |
 
+On Linux, checking whether a process group is all zombies stops on the
+first live member. Before reporting `Unreaped`, two complete observations
+must agree that only zombies remain.
+
 The Unix backends signal the process group. A group ID reused between checks
 can refer to a different group.
 

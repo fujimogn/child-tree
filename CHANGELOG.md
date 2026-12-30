@@ -8,6 +8,13 @@ three crates are released together with the same version.
 
 ## [Unreleased]
 
+## [0.2.7]
+
+### Changed
+
+- Stop Linux process-group zombie scans when a live member is found.
+  Confirm an all-zombie group with two complete observations as before.
+
 ## [0.2.6] - 2026-12-27
 
 ### Fixed
@@ -203,7 +210,8 @@ The first release on crates.io. It breaks the 0.1 API; the
 
 First public version, published on GitHub as proctree.
 
-[Unreleased]: https://github.com/fujimogn/child-tree/compare/v0.2.6...HEAD
+[Unreleased]: https://github.com/fujimogn/child-tree/compare/v0.2.7...HEAD
+[0.2.7]: https://github.com/fujimogn/child-tree/compare/v0.2.6...v0.2.7
 [0.2.6]: https://github.com/fujimogn/child-tree/compare/v0.2.5...v0.2.6
 [0.2.5]: https://github.com/fujimogn/child-tree/compare/v0.2.4...v0.2.5
 [0.2.4]: https://github.com/fujimogn/child-tree/compare/v0.2.3...v0.2.4

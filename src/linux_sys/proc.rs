@@ -123,17 +123,35 @@ pub(super) fn parse_stat(text: &[u8]) -> Option<Stat> {
 /// its `stat` showed.
 pub(crate) fn group_members(pgrp: i32) -> Vec<(i32, Stat)> {
     let mut members = Vec::new();
-    scan_group(pgrp, |pid, stat| {
-        members.push((pid, stat));
-        true
-    });
+    if let Ok(pids) = proc_pids() {
+        let mut reader = StatReader::default();
+        scan_group(
+            pgrp,
+            pids,
+            |pid| reader.try_read(pid),
+            |pid, stat| {
+                members.push((pid, stat));
+                true
+            },
+        );
+    }
     members
 }
 
 pub(crate) fn group_zombies(pgrp: i32) -> Option<bool> {
+    let pids = proc_pids().ok()?;
+    let mut reader = StatReader::default();
+    group_zombies_in(pgrp, pids, |pid| reader.try_read(pid))
+}
+
+fn group_zombies_in(
+    pgrp: i32,
+    pids: impl Iterator<Item = io::Result<i32>>,
+    read_stat: impl FnMut(i32) -> io::Result<Stat>,
+) -> Option<bool> {
     let mut has_zombie = false;
     let mut has_live_member = false;
-    let complete = scan_group(pgrp, |_, stat| {
+    let complete = scan_group(pgrp, pids, read_stat, |_, stat| {
         if stat.is_zombie() {
             has_zombie = true;
             true
@@ -149,27 +167,28 @@ pub(crate) fn group_zombies(pgrp: i32) -> Option<bool> {
     }
 }
 
+fn proc_pids() -> io::Result<impl Iterator<Item = io::Result<i32>>> {
+    Ok(fs::read_dir("/proc")?.filter_map(|entry| match entry {
+        Ok(entry) => entry.file_name().to_str()?.parse().ok().map(Ok),
+        Err(error) => Some(Err(error)),
+    }))
+}
+
 /// Visit group members until the callback stops the scan. An unreadable
 /// process may belong to this group, so only a complete scan can settle it.
-fn scan_group(pgrp: i32, mut visit: impl FnMut(i32, Stat) -> bool) -> bool {
-    let Ok(entries) = fs::read_dir("/proc") else {
-        return false;
-    };
-    let mut reader = StatReader::default();
+fn scan_group(
+    pgrp: i32,
+    pids: impl Iterator<Item = io::Result<i32>>,
+    mut read_stat: impl FnMut(i32) -> io::Result<Stat>,
+    mut visit: impl FnMut(i32, Stat) -> bool,
+) -> bool {
     let mut complete = true;
-    for entry in entries {
-        let Ok(entry) = entry else {
+    for pid in pids {
+        let Ok(pid) = pid else {
             complete = false;
             continue;
         };
-        let Some(pid) = entry
-            .file_name()
-            .to_str()
-            .and_then(|name| name.parse().ok())
-        else {
-            continue;
-        };
-        match reader.try_read(pid) {
+        match read_stat(pid) {
             Ok(stat) if stat.pgrp == pgrp => {
                 if !visit(pid, stat) {
                     return false;
@@ -186,6 +205,31 @@ fn scan_group(pgrp: i32, mut visit: impl FnMut(i32, Stat) -> bool) -> bool {
         }
     }
     complete
+}
+
+#[cfg(test)]
+#[test]
+fn group_zombies_stops_reading_after_a_live_member_of_its_group() {
+    let group = 101;
+    let mut inspected = Vec::new();
+    let result = group_zombies_in(group, (1..=4).map(Ok), |pid| {
+        inspected.push(pid);
+        let (pgrp, state) = match pid {
+            1 => (group + 1, b'R'),
+            2 => (group, b'Z'),
+            3 => (group, b'S'),
+            _ => panic!("read another process after finding a live group member"),
+        };
+        Ok(Stat {
+            state,
+            threads: 1,
+            ppid: 1,
+            pgrp,
+            start: 10,
+        })
+    });
+    assert_eq!(result, Some(false));
+    assert_eq!(inspected, [1, 2, 3]);
 }
 
 /// Read the start time each time a cgroup is named. Proc reports it in the
