@@ -8,7 +8,7 @@ three crates are released together with the same version.
 
 ## [Unreleased]
 
-## [0.2.7]
+## [0.2.7] - 2026-12-30
 
 ### Changed
 
