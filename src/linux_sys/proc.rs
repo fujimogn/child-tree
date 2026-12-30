@@ -122,22 +122,40 @@ pub(super) fn parse_stat(text: &[u8]) -> Option<Stat> {
 /// Every process whose process group is `pgrp`, zombies included, with what
 /// its `stat` showed.
 pub(crate) fn group_members(pgrp: i32) -> Vec<(i32, Stat)> {
-    scan_group(pgrp).0
+    let mut members = Vec::new();
+    scan_group(pgrp, |pid, stat| {
+        members.push((pid, stat));
+        true
+    });
+    members
 }
 
 pub(crate) fn group_zombies(pgrp: i32) -> Option<bool> {
-    let (members, complete) = scan_group(pgrp);
-    complete.then(|| !members.is_empty() && members.iter().all(|(_, stat)| stat.is_zombie()))
+    let mut has_zombie = false;
+    let mut has_live_member = false;
+    let complete = scan_group(pgrp, |_, stat| {
+        if stat.is_zombie() {
+            has_zombie = true;
+            true
+        } else {
+            has_live_member = true;
+            false
+        }
+    });
+    if has_live_member {
+        Some(false)
+    } else {
+        complete.then_some(has_zombie)
+    }
 }
 
-/// An unreadable process might belong to this group. Report it separately
-/// from the observed members so an incomplete scan cannot settle a tree.
-fn scan_group(pgrp: i32) -> (Vec<(i32, Stat)>, bool) {
+/// Visit group members until the callback stops the scan. An unreadable
+/// process may belong to this group, so only a complete scan can settle it.
+fn scan_group(pgrp: i32, mut visit: impl FnMut(i32, Stat) -> bool) -> bool {
     let Ok(entries) = fs::read_dir("/proc") else {
-        return (Vec::new(), false);
+        return false;
     };
     let mut reader = StatReader::default();
-    let mut members = Vec::new();
     let mut complete = true;
     for entry in entries {
         let Ok(entry) = entry else {
@@ -152,7 +170,11 @@ fn scan_group(pgrp: i32) -> (Vec<(i32, Stat)>, bool) {
             continue;
         };
         match reader.try_read(pid) {
-            Ok(stat) if stat.pgrp == pgrp => members.push((pid, stat)),
+            Ok(stat) if stat.pgrp == pgrp => {
+                if !visit(pid, stat) {
+                    return false;
+                }
+            }
             Err(error) if is_errno(&error, Errno::SRCH) => {}
             Err(error)
                 if error.kind() == io::ErrorKind::NotFound
@@ -163,7 +185,7 @@ fn scan_group(pgrp: i32) -> (Vec<(i32, Stat)>, bool) {
             _ => {}
         }
     }
-    (members, complete)
+    complete
 }
 
 /// Read the start time each time a cgroup is named. Proc reports it in the

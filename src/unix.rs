@@ -55,8 +55,8 @@ pub(crate) struct Tree {
     /// signal is sent again, since the ID may be reused once the zombies are
     /// reaped.
     settled: Option<TreeState>,
-    /// How often the members are scanned for zombies: a scan reads every
-    /// process, so it is spaced out while live members remain.
+    /// Zombie scans are spaced out while live members remain. A scan may
+    /// still need to read every process.
     scan: Scan,
     /// The tree was handed back to the system; dropping it does nothing.
     detached: bool,
